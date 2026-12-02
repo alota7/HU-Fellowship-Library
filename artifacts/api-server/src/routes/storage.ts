@@ -1,4 +1,5 @@
 import { Readable } from 'node:stream';
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -274,7 +275,9 @@ router.get(
       response.headers.forEach((value, key) => res.setHeader(key, value));
 
       if (response.body) {
-        const nodeStream = Readable.fromWeb(response.body as ReadableStream<Uint8Array>);
+        const nodeStream = Readable.fromWeb(
+          response.body as unknown as NodeReadableStream<Uint8Array>,
+        );
         nodeStream.pipe(res);
       } else {
         res.end();
@@ -306,7 +309,9 @@ router.get('/storage/objects/*path', async (req: Request, res: Response) => {
     response.headers.forEach((value, key) => res.setHeader(key, value));
 
     if (response.body) {
-      const nodeStream = Readable.fromWeb(response.body as ReadableStream<Uint8Array>);
+      const nodeStream = Readable.fromWeb(
+        response.body as unknown as NodeReadableStream<Uint8Array>,
+      );
       nodeStream.pipe(res);
     } else {
       res.end();
