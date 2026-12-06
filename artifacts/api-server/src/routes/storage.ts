@@ -8,6 +8,7 @@ import { Router, type IRouter, type Request, type Response } from 'express';
 import {
   buildB2ObjectKey,
   createPresignedDownloadUrl,
+  createPresignedUploadUrl,
   getMissingB2EnvVars,
   inferContentTypeFromKey,
   isB2Configured,
@@ -28,6 +29,8 @@ const objectStorageService = new ObjectStorageService();
 const LOCAL_UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
 const MAX_COVER_BYTES = 50 * 1024 * 1024; // 50 MB for cover images
 const MAX_DOCUMENT_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB for books and study notes
+// Vercel Serverless Functions cap request payloads at 4.5 MB, so route larger uploads straight to B2.
+const VERCEL_SAFE_PROXY_UPLOAD_BYTES = 4 * 1024 * 1024;
 
 const ALLOWED_EXTENSIONS: Record<StoragePurpose, string[]> = {
   cover: ['png', 'jpg', 'jpeg', 'webp'],
@@ -110,8 +113,19 @@ router.post(
       const fileId = crypto.randomUUID();
       const objectKey = buildB2ObjectKey(purpose, fileId, name);
       const safeFilename = objectKey.split('/').pop() || 'file';
-      const origin = getRequestOrigin(req);
-      const uploadURL = `${origin}/api/storage/uploads/b2/${purpose}/${fileId}/${encodeURIComponent(safeFilename)}`;
+      const useDirectB2Upload =
+        process.env.B2_DIRECT_UPLOAD === 'true' ||
+        (process.env.VERCEL === '1' && size > VERCEL_SAFE_PROXY_UPLOAD_BYTES);
+
+      const uploadURL = useDirectB2Upload
+        ? (
+            await createPresignedUploadUrl({
+              key: objectKey,
+              contentType: contentType || inferContentTypeFromKey(objectKey),
+              expiresInSeconds: 900,
+            })
+          ).url
+        : `${getRequestOrigin(req)}/api/storage/uploads/b2/${purpose}/${fileId}/${encodeURIComponent(safeFilename)}`;
 
       res.json(
         RequestUploadUrlResponse.parse({

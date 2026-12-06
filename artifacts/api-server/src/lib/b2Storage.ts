@@ -232,6 +232,32 @@ export async function uploadObjectToB2(params: {
 }
 
 /**
+ * Generates a short-lived temporary S3 presigned PUT URL so browsers can upload
+ * large files directly to the private Backblaze B2 bucket without passing through Express.
+ */
+export async function createPresignedUploadUrl(params: {
+  key: string;
+  contentType: string;
+  expiresInSeconds?: number;
+}): Promise<{ url: string; expiresIn: number; objectKey: string }> {
+  if (!isB2ObjectKey(params.key)) {
+    throw new Error(`Invalid B2 object key: ${params.key}`);
+  }
+
+  const { client, config } = getB2S3Client();
+  const expiresIn = Math.max(60, Math.min(3600, params.expiresInSeconds ?? 900));
+
+  const command = new PutObjectCommand({
+    Bucket: config.bucketName,
+    Key: params.key,
+    ContentType: params.contentType,
+  });
+
+  const url = await getSignedUrl(client, command, { expiresIn });
+  return { url, expiresIn, objectKey: params.key };
+}
+
+/**
  * Generates a short-lived temporary S3 presigned URL to read or download an object from private B2 storage.
  */
 export async function createPresignedDownloadUrl(

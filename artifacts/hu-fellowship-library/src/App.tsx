@@ -202,15 +202,25 @@ async function uploadLibraryFile(file: File, purpose: UploadPurpose) {
   if (!request.ok) throw new Error((await request.json().catch(() => ({}))).error ?? 'Could not prepare the file upload.');
   const { uploadURL, objectPath } = await request.json();
   const parsedUploadUrl = new URL(uploadURL, window.location.origin);
-  const uploadTarget = parsedUploadUrl.pathname.startsWith('/api/storage/')
+  const isProxyUpload = parsedUploadUrl.pathname.startsWith('/api/storage/');
+  const uploadTarget = isProxyUpload
     ? `${parsedUploadUrl.pathname}${parsedUploadUrl.search}`
     : uploadURL;
-  const uploaded = await fetch(uploadTarget, {
-    method: 'PUT',
-    credentials: parsedUploadUrl.pathname.startsWith('/api/storage/') ? 'include' : 'omit',
-    body: file,
-    headers: { 'Content-Type': contentType },
-  });
+  let uploaded: globalThis.Response;
+  try {
+    uploaded = await fetch(uploadTarget, {
+      method: 'PUT',
+      credentials: isProxyUpload ? 'include' : 'omit',
+      body: file,
+      headers: { 'Content-Type': contentType },
+    });
+  } catch {
+    throw new Error(
+      isProxyUpload
+        ? 'The file upload could not reach the server. Please try again.'
+        : 'Direct upload to Backblaze B2 was blocked. Ensure Backblaze B2 S3 CORS allows PUT from this site.',
+    );
+  }
   if (!uploaded.ok) {
     const errBody = await uploaded.json().catch(() => ({}));
     throw new Error(errBody.error || 'The file could not be uploaded. Please try again.');
