@@ -31,6 +31,29 @@ const MAX_COVER_BYTES = 50 * 1024 * 1024; // 50 MB for cover images
 const MAX_DOCUMENT_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB for books and study notes
 // Vercel Serverless Functions cap request payloads at 4.5 MB, so route larger uploads straight to B2.
 const VERCEL_SAFE_PROXY_UPLOAD_BYTES = 4 * 1024 * 1024;
+const DIRECT_BUFFER_UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
+
+async function readUploadBuffer(req: Request, maxBytes: number): Promise<Buffer> {
+  const existingBody = (req as { body?: unknown }).body;
+  if (Buffer.isBuffer(existingBody)) {
+    if (existingBody.byteLength > maxBytes) {
+      throw Object.assign(new Error('File exceeds proxy upload buffer limit.'), { statusCode: 413 });
+    }
+    return existingBody;
+  }
+
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      throw Object.assign(new Error('File exceeds proxy upload buffer limit.'), { statusCode: 413 });
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
 
 const ALLOWED_EXTENSIONS: Record<StoragePurpose, string[]> = {
   cover: ['png', 'jpg', 'jpeg', 'webp'],
@@ -189,24 +212,45 @@ router.put(
     try {
       const objectKey = buildB2ObjectKey(rawPurpose, fileId, decodedFilename);
       const contentType = req.get('content-type') || inferContentTypeFromKey(objectKey);
+      const shouldBufferUpload =
+        process.env.VERCEL === '1' ||
+        Buffer.isBuffer((req as { body?: unknown }).body) ||
+        (typeof contentLength === 'number' && !Number.isNaN(contentLength) && contentLength <= DIRECT_BUFFER_UPLOAD_MAX_BYTES);
+
+      const uploadBody = shouldBufferUpload
+        ? await readUploadBuffer(req, DIRECT_BUFFER_UPLOAD_MAX_BYTES)
+        : req;
+
+      if (Buffer.isBuffer(uploadBody) && uploadBody.byteLength === 0) {
+        res.status(400).json({ error: 'Selected file is empty.' });
+        return;
+      }
+
       const result = await uploadObjectToB2({
         key: objectKey,
-        body: req,
+        body: uploadBody,
         contentType,
-        contentLength,
+        contentLength: Buffer.isBuffer(uploadBody) ? uploadBody.byteLength : contentLength,
       });
 
       res.status(200).json({ ok: true, key: result.key, etag: result.etag });
     } catch (error) {
+      const errObj = error as { Code?: string; name?: string; message?: string; statusCode?: number } | null;
+      if (errObj?.statusCode === 413) {
+        res.status(413).json({ error: 'File is too large for server proxy upload.' });
+        return;
+      }
       req.log.error({ err: error }, 'Error uploading file to Backblaze B2');
-      const code = (error as { Code?: string; name?: string } | null)?.Code || (error as { name?: string } | null)?.name || '';
+      const code = errObj?.Code || errObj?.name || '';
       const message = code === 'InvalidAccessKeyId'
         ? 'Backblaze B2 rejected B2_KEY_ID (InvalidAccessKeyId). Set B2_KEY_ID to the Backblaze keyID, not keyName.'
         : code === 'SignatureDoesNotMatch'
           ? 'Backblaze B2 rejected B2_APPLICATION_KEY (SignatureDoesNotMatch). Check B2_APPLICATION_KEY matches B2_KEY_ID.'
-          : code === 'NoSuchBucket'
-            ? 'Backblaze B2 bucket was not found (NoSuchBucket). Check B2_BUCKET_NAME.'
-            : 'Failed to upload file to Backblaze B2 storage.';
+          : code === 'AccessDenied'
+            ? 'Backblaze B2 denied write access (AccessDenied). Ensure this application key has Write permission on the bucket.'
+            : code === 'NoSuchBucket'
+              ? 'Backblaze B2 bucket was not found (NoSuchBucket). Check B2_BUCKET_NAME.'
+              : 'Failed to upload file to Backblaze B2 storage.';
       res.status(500).json({ error: message });
     }
   },
