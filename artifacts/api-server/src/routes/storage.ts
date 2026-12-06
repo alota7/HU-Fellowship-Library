@@ -199,7 +199,15 @@ router.put(
       res.status(200).json({ ok: true, key: result.key, etag: result.etag });
     } catch (error) {
       req.log.error({ err: error }, 'Error uploading file to Backblaze B2');
-      res.status(500).json({ error: 'Failed to upload file to Backblaze B2 storage.' });
+      const code = (error as { Code?: string; name?: string } | null)?.Code || (error as { name?: string } | null)?.name || '';
+      const message = code === 'InvalidAccessKeyId'
+        ? 'Backblaze B2 rejected B2_KEY_ID (InvalidAccessKeyId). Set B2_KEY_ID to the Backblaze keyID, not keyName.'
+        : code === 'SignatureDoesNotMatch'
+          ? 'Backblaze B2 rejected B2_APPLICATION_KEY (SignatureDoesNotMatch). Check B2_APPLICATION_KEY matches B2_KEY_ID.'
+          : code === 'NoSuchBucket'
+            ? 'Backblaze B2 bucket was not found (NoSuchBucket). Check B2_BUCKET_NAME.'
+            : 'Failed to upload file to Backblaze B2 storage.';
+      res.status(500).json({ error: message });
     }
   },
 );

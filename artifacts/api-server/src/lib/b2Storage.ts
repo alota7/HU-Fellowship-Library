@@ -53,16 +53,20 @@ function resolveEndpointAndRegion(rawEndpoint: string, rawRegion: string): { end
   return { endpoint, region };
 }
 
+function cleanEnv(raw: string | undefined): string {
+  return (raw || "").trim().replace(/^["']|["']$/g, "").trim();
+}
+
 /**
  * Returns normalized Backblaze B2 configuration from process.env.
  */
 export function getB2Config(): B2Config {
-  const keyId = (process.env.B2_KEY_ID || "").trim();
-  const applicationKey = (process.env.B2_APPLICATION_KEY || "").trim();
-  const bucketName = (process.env.B2_BUCKET_NAME || "").trim();
+  const keyId = cleanEnv(process.env.B2_KEY_ID);
+  const applicationKey = cleanEnv(process.env.B2_APPLICATION_KEY);
+  const bucketName = cleanEnv(process.env.B2_BUCKET_NAME);
   const { endpoint, region } = resolveEndpointAndRegion(
-    process.env.B2_ENDPOINT || "",
-    process.env.B2_REGION || "",
+    cleanEnv(process.env.B2_ENDPOINT),
+    cleanEnv(process.env.B2_REGION),
   );
 
   return { keyId, applicationKey, bucketName, endpoint, region };
