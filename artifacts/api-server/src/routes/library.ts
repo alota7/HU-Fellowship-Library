@@ -55,7 +55,8 @@ type Book = {
 };
 
 const router: IRouter = Router();
-const sessions = new Map<string, User>();
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 90; // 90 days
+const SESSION_REFRESH_THRESHOLD_MS = SESSION_TTL_MS / 2;
 const passwordResetRequests = new Map<string, { codeHash: string; expiresAt: number }>();
 const runtimeAvailability = new Map<number, number>();
 const requests: Array<{
@@ -181,50 +182,104 @@ function hashResetCode(code: string) {
   return crypto.createHash("sha256").update(code).digest("hex");
 }
 
-router.use(async (req: any, _res, next) => {
-  const token = req.cookies?.hu_session ?? req.headers.authorization?.replace("Bearer ", "");
+function extractSessionToken(req: Request): string | undefined {
+  const cookieToken = req.cookies?.hu_session;
+  if (typeof cookieToken === "string" && cookieToken.trim()) {
+    return cookieToken.trim();
+  }
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === "string") {
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (match?.[1]?.trim()) {
+      return match[1].trim();
+    }
+  }
+  return undefined;
+}
+
+function sessionCookieOptions(req: Request) {
+  return {
+    httpOnly: true,
+    sameSite: "lax" as const,
+    secure: isHttpsRequest(req),
+    path: "/",
+  };
+}
+
+function attachSessionCookie(req: Request, res: Response, token: string, expiresAt: Date): void {
+  res.cookie("hu_session", token, {
+    ...sessionCookieOptions(req),
+    maxAge: SESSION_TTL_MS,
+    expires: expiresAt,
+  });
+}
+
+async function querySessionRow(token: string) {
+  const [row] = await db
+    .select({
+      user: libraryUsers,
+      session: librarySessions,
+    })
+    .from(librarySessions)
+    .innerJoin(libraryUsers, eq(libraryUsers.id, librarySessions.userId))
+    .where(and(eq(librarySessions.token, token), gt(librarySessions.expiresAt, new Date())))
+    .limit(1);
+  return row;
+}
+
+router.use(async (req: any, res, next) => {
+  const token = extractSessionToken(req);
   if (!token) {
     req.user = undefined;
     return next();
   }
 
-  const cached = sessions.get(token);
-  if (cached) {
-    req.user = cached;
-    return next();
-  }
-
-  try {
-    const [row] = await db
-      .select({
-        user: libraryUsers,
-        session: librarySessions,
-      })
-      .from(librarySessions)
-      .innerJoin(libraryUsers, eq(libraryUsers.id, librarySessions.userId))
-      .where(and(eq(librarySessions.token, token), gt(librarySessions.expiresAt, new Date())))
-      .limit(1);
-
-    if (row?.user) {
-      sessions.set(token, row.user);
-      req.user = row.user;
-    } else {
+  const nowMs = Date.now();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const row = await querySessionRow(token);
+      if (row?.user) {
+        const expiresAtMs = row.session.expiresAt.getTime();
+        req.user = row.user;
+        if (expiresAtMs - nowMs < SESSION_REFRESH_THRESHOLD_MS) {
+          const nextExpires = new Date(nowMs + SESSION_TTL_MS);
+          attachSessionCookie(req, res, token, nextExpires);
+          try {
+            await db
+              .update(librarySessions)
+              .set({ expiresAt: nextExpires })
+              .where(eq(librarySessions.token, token));
+          } catch {
+            // Non-fatal if renewal write fails transiently
+          }
+        }
+      } else {
+        req.user = undefined;
+      }
+      req.authLookupError = false;
+      return next();
+    } catch (err) {
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        continue;
+      }
+      console.error("Session lookup error:", err);
       req.user = undefined;
+      req.authLookupError = true;
     }
-  } catch (err) {
-    console.error("Session lookup error:", err);
-    req.user = undefined;
   }
   next();
 });
 
 function currentUser(req: any) {
-  if (req.user) return req.user;
-  const token = req.cookies?.hu_session ?? req.headers.authorization?.replace("Bearer ", "");
-  return token ? sessions.get(token) : undefined;
+  return req.user;
 }
 
 function requireUser(req: any, res: any) {
+  if (req.authLookupError) {
+    res.status(503).json({ error: "Session verification is temporarily unavailable. Please try again." });
+    return undefined;
+  }
   const user = currentUser(req);
   if (!user) {
     res.status(401).json({ error: "Please log in first." });
@@ -252,6 +307,9 @@ function now() {
 }
 
 router.get("/auth/me", (req, res) => {
+  if ((req as any).authLookupError) {
+    return res.status(503).json({ error: "Session verification is temporarily unavailable. Please try again." });
+  }
   const user = currentUser(req);
   if (!user) return res.status(401).json({ error: "Not authenticated." });
   return res.json(publicUser(user));
@@ -263,27 +321,29 @@ function isHttpsRequest(req: Request): boolean {
   return Boolean(forwarded && forwarded.split(",")[0]?.trim().toLowerCase() === "https");
 }
 
-async function createAndAttachSession(req: Request, res: Response, user: User): Promise<void> {
+async function createAndAttachSession(req: Request, res: Response, user: User): Promise<string> {
   const token = crypto.randomUUID();
-  const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24 * 14); // 14 days
-  sessions.set(token, user);
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
 
-  try {
-    await db.insert(librarySessions).values({
-      token,
-      userId: user.id,
-      expiresAt,
-    });
-  } catch (err) {
-    console.error("Failed saving session to db:", err);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await db.insert(librarySessions).values({
+        token,
+        userId: user.id,
+        expiresAt,
+      });
+      break;
+    } catch (err) {
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        continue;
+      }
+      console.error("Failed saving session to db:", err);
+    }
   }
 
-  res.cookie("hu_session", token, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: isHttpsRequest(req),
-    maxAge: 1000 * 60 * 60 * 24 * 14,
-  });
+  attachSessionCookie(req, res, token, expiresAt);
+  return token;
 }
 
 router.post("/auth/login", async (req, res) => {
@@ -302,8 +362,8 @@ router.post("/auth/login", async (req, res) => {
     return res.status(401).json({ error: "Invalid email or password." });
   }
 
-  await createAndAttachSession(req, res, existing);
-  return res.json({ user: publicUser(existing) });
+  const token = await createAndAttachSession(req, res, existing);
+  return res.json({ user: publicUser(existing), token });
 });
 
 router.post("/auth/register", async (req, res) => {
@@ -370,8 +430,8 @@ router.post("/auth/register", async (req, res) => {
     return res.status(409).json({ error: "This email is already registered. Please sign in or use forgot password." });
   }
 
-  await createAndAttachSession(req, res, member);
-  return res.status(201).json({ user: publicUser(member) });
+  const token = await createAndAttachSession(req, res, member);
+  return res.status(201).json({ user: publicUser(member), token });
 });
 
 router.post("/auth/google", async (req, res) => {
@@ -449,9 +509,9 @@ router.post("/auth/google", async (req, res) => {
     user.emailVerified = true;
   }
 
-  await createAndAttachSession(req, res, user);
+  const token = await createAndAttachSession(req, res, user);
 
-  return res.json({ user: publicUser(user), message: `Successfully authenticated with Google as ${email}` });
+  return res.json({ user: publicUser(user), token, message: `Successfully authenticated with Google as ${email}` });
 });
 
 router.post("/auth/request-password-reset", async (req, res) => {
@@ -559,14 +619,13 @@ router.post("/auth/change-password", async (req, res) => {
 });
 
 router.post("/auth/logout", async (req, res) => {
-  const token = req.cookies?.hu_session;
+  const token = extractSessionToken(req);
   if (token) {
-    sessions.delete(token);
     try {
       await db.delete(librarySessions).where(eq(librarySessions.token, token));
     } catch (err) {}
   }
-  res.clearCookie("hu_session");
+  res.clearCookie("hu_session", sessionCookieOptions(req));
   return res.status(204).send();
 });
 
@@ -652,15 +711,33 @@ async function serveStoredObject({
   return res.sendFile(targetPath);
 }
 
+async function ensureCategoryExists(rawName: string): Promise<string> {
+  const name = rawName.trim();
+  const existingCategories = await db
+    .select({ name: libraryCategories.name })
+    .from(libraryCategories);
+  const existing = existingCategories.find(
+    (item) => item.name.trim().toLocaleLowerCase() === name.toLocaleLowerCase(),
+  );
+  if (existing) return existing.name;
+
+  await db
+    .insert(libraryCategories)
+    .values({ name })
+    .onConflictDoNothing({ target: libraryCategories.name });
+  return name;
+}
+
 router.get("/books", async (req, res) => {
   const parsed = ListBooksQueryParams.safeParse(req.query);
   const query = parsed.success ? parsed.data : { search: "", category: "", type: "all" as const };
   const search = (query.search ?? "").toLowerCase();
+  const requestedCategory = (query.category ?? "").trim().toLocaleLowerCase();
   const isAuthed = Boolean(currentUser(req));
   const rows = await db.select().from(libraryBooks);
   const filtered = rows.map((row) => publicBook(row, isAuthed)).filter((book) => {
     const matchesSearch = !search || `${book.title} ${book.author} ${book.category}`.toLowerCase().includes(search);
-    const matchesCategory = !query.category || book.category === query.category;
+    const matchesCategory = !requestedCategory || book.category.trim().toLocaleLowerCase() === requestedCategory;
     const matchesType = query.type === "all" || book.type === query.type;
     return matchesSearch && matchesCategory && matchesType;
   });
@@ -755,11 +832,17 @@ router.post("/books", async (req, res) => {
   if (!requireAdmin(req, res)) return;
   const parsed = CreateBookBody.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Complete the required book fields." });
+  const rawCategory = parsed.data.category.trim();
+  if (rawCategory.length < 2 || rawCategory.length > 80) {
+    return res.status(400).json({ error: "Enter a category name between 2 and 80 characters." });
+  }
+  const category = await ensureCategoryExists(rawCategory);
   const fileUrl = parsed.data.type === "softcopy" ? (parsed.data.fileUrl ?? null) : null;
   const [row] = await db
     .insert(libraryBooks)
     .values({
       ...parsed.data,
+      category,
       isbn: parsed.data.isbn ?? null,
       publisher: parsed.data.publisher ?? null,
       year: parsed.data.year ?? null,
@@ -780,6 +863,11 @@ router.put("/books/:id", async (req, res) => {
   if (!existing) return res.status(404).json({ error: "Book not found." });
   const parsed = CreateBookBody.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Complete the required book fields." });
+  const rawCategory = parsed.data.category.trim();
+  if (rawCategory.length < 2 || rawCategory.length > 80) {
+    return res.status(400).json({ error: "Enter a category name between 2 and 80 characters." });
+  }
+  const category = await ensureCategoryExists(rawCategory);
   const available = typeof req.body?.available === "number"
     ? Math.max(0, Math.min(parsed.data.total, req.body.available))
     : Math.min(existing.available, parsed.data.total);
@@ -790,6 +878,7 @@ router.put("/books/:id", async (req, res) => {
     .update(libraryBooks)
     .set({
       ...parsed.data,
+      category,
       isbn: parsed.data.isbn ?? null,
       publisher: parsed.data.publisher ?? null,
       year: parsed.data.year ?? null,
@@ -855,20 +944,45 @@ router.delete("/books/:id", async (req, res) => {
 });
 
 router.get("/categories", async (_req, res) => {
-  const [categoryRows, bookRows] = await Promise.all([
-    db.select().from(libraryCategories),
-    db.select({ category: libraryBooks.category }).from(libraryBooks),
-  ]);
+  const bookRows = await db.select({ category: libraryBooks.category }).from(libraryBooks);
+  const existingCategoryRows = await db.select().from(libraryCategories);
+  const knownLower = new Set(
+    existingCategoryRows.map((c) => c.name.trim().toLocaleLowerCase()),
+  );
+
+  let insertedMissing = false;
+  for (const book of bookRows) {
+    const trimmed = book.category?.trim();
+    if (trimmed && trimmed.length >= 2 && !knownLower.has(trimmed.toLocaleLowerCase())) {
+      knownLower.add(trimmed.toLocaleLowerCase());
+      await db
+        .insert(libraryCategories)
+        .values({ name: trimmed })
+        .onConflictDoNothing({ target: libraryCategories.name });
+      insertedMissing = true;
+    }
+  }
+
+  const categoryRows = insertedMissing
+    ? await db.select().from(libraryCategories)
+    : existingCategoryRows;
+
   const counts = new Map<string, number>();
   for (const book of bookRows) {
-    counts.set(book.category, (counts.get(book.category) ?? 0) + 1);
+    const key = book.category?.trim().toLocaleLowerCase();
+    if (key) {
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
   }
-  return res.json(
-    categoryRows.map((category) => ({
+
+  const result = categoryRows
+    .map((category) => ({
       ...category,
-      bookCount: counts.get(category.name) ?? 0,
-    })),
-  );
+      bookCount: counts.get(category.name.trim().toLocaleLowerCase()) ?? 0,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  return res.json(result);
 });
 
 router.post("/categories", async (req, res) => {

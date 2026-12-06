@@ -1,11 +1,11 @@
-import { type ReactNode, createContext, useContext, useEffect, useState, useMemo } from 'react';
+import { type ReactNode, createContext, useContext, useEffect, useState, useMemo, useRef } from 'react';
 import { QueryClient, QueryClientProvider, useQueryClient, useQuery, useMutation } from '@tanstack/react-query';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { Toaster } from '@/components/ui/toaster';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import {
-  BookOpen, BookMarked, Bookmark, Calendar, Check, ChevronRight, CircleUserRound, Clock3, Download, Eye, EyeOff,
+  BookOpen, BookMarked, Bookmark, Calendar, Check, ChevronDown, ChevronRight, CircleUserRound, Clock3, Download, Eye, EyeOff,
   FileText, FolderOpen, HelpCircle, Home as HomeIcon, KeyRound, LayoutGrid, Library, Lock, LogOut, Mail, Menu, MessageSquare, Moon, Pencil, Plus, Search, Send, Settings, ShieldCheck, Sparkles, Sun,
   UserRound, Users, X, ArrowLeft, ArrowRight, ArrowUpRight, AlertCircle, LoaderCircle
 } from 'lucide-react';
@@ -17,13 +17,180 @@ import {
   useGetBook, useGetCurrentUser, useGetDashboardSummary, useListBooks, useListBorrowingRequests,
   useListBorrowings, useListCategories, useListStudyNotes, useLogin, useLogout, useRegister, useUpdateBook,
   useApproveBorrowingRequest, useRejectBorrowingRequest, useApproveStudyNote, useRejectStudyNote, useDeleteStudyNote,
-  useRequestPasswordReset, useResetPassword,
+  useRequestPasswordReset, useResetPassword, setAuthTokenGetter,
 } from '@workspace/api-client-react';
 import type { Book, BorrowingRequest, DashboardSummary, StudyNote, User } from '@workspace/api-client-react';
 import { Link, Route, Switch, useLocation, useParams } from 'wouter';
 import logoAsset from '@/assets/hu-logo.png';
 
-const queryClient = new QueryClient();
+const AUTH_TOKEN_KEY = 'hu_session_token';
+const AUTH_USER_KEY = 'hu_auth_user';
+
+function getStoredSessionToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const token = window.localStorage.getItem(AUTH_TOKEN_KEY);
+    return token && token.trim() ? token.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function setStoredSessionToken(token: string | null) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (token && token.trim()) {
+      window.localStorage.setItem(AUTH_TOKEN_KEY, token.trim());
+    } else {
+      window.localStorage.removeItem(AUTH_TOKEN_KEY);
+    }
+  } catch {
+    // Ignore storage access restrictions
+  }
+}
+
+function getStoredAuthUser(): User | undefined {
+  if (typeof window === 'undefined') return undefined;
+  try {
+    const raw = window.localStorage.getItem(AUTH_USER_KEY);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as User | null;
+    return parsed && typeof parsed.id === 'number' && typeof parsed.role === 'string'
+      ? parsed
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function setStoredAuthUser(user: User | null) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (user) {
+      window.localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
+    } else {
+      window.localStorage.removeItem(AUTH_USER_KEY);
+    }
+  } catch {
+    // Ignore storage access restrictions
+  }
+}
+
+function persistAuthSession(user: User, token?: string | null) {
+  setStoredAuthUser(user);
+  if (typeof token === 'string' && token.trim()) {
+    setStoredSessionToken(token);
+  }
+}
+
+function clearStoredAuthSession() {
+  setStoredSessionToken(null);
+  setStoredAuthUser(null);
+}
+
+function isUnauthorizedError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { status?: unknown; response?: { status?: unknown }; message?: unknown };
+  const status = candidate.status ?? candidate.response?.status;
+  if (status === 401) return true;
+  return typeof candidate.message === 'string' && candidate.message.includes('HTTP 401');
+}
+
+async function authedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<globalThis.Response> {
+  const headers = new Headers(init.headers ?? undefined);
+  const token = getStoredSessionToken();
+  if (token && !headers.has('authorization')) {
+    headers.set('authorization', `Bearer ${token}`);
+  }
+  return fetch(input, {
+    ...init,
+    credentials: init.credentials ?? 'include',
+    headers,
+  });
+}
+
+setAuthTokenGetter(() => getStoredSessionToken());
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 60_000,
+      gcTime: 1000 * 60 * 60 * 24,
+      refetchOnWindowFocus: true,
+      retry: (failureCount, error) => {
+        if (isUnauthorizedError(error)) return false;
+        return failureCount < 2;
+      },
+    },
+  },
+});
+
+function useAuthSession(options?: { enabled?: boolean; refetchOnWindowFocus?: boolean }) {
+  const qc = useQueryClient();
+  const query = useGetCurrentUser({
+    query: {
+      enabled: options?.enabled,
+      queryKey: getGetCurrentUserQueryKey(),
+      initialData: () => getStoredAuthUser(),
+      initialDataUpdatedAt: 0,
+      refetchOnWindowFocus: options?.refetchOnWindowFocus ?? true,
+      retry: (failureCount, error) => {
+        if (isUnauthorizedError(error)) return false;
+        return failureCount < 2;
+      },
+    },
+  });
+
+  useEffect(() => {
+    if (query.data) {
+      setStoredAuthUser(query.data);
+    }
+  }, [query.data]);
+
+  useEffect(() => {
+    if (query.isError && isUnauthorizedError(query.error)) {
+      const hadCached = Boolean(getStoredAuthUser() || getStoredSessionToken() || qc.getQueryData(getGetCurrentUserQueryKey()));
+      clearStoredAuthSession();
+      if (hadCached) {
+        qc.setQueryData(getGetCurrentUserQueryKey(), null);
+      }
+    }
+  }, [query.isError, query.error, qc]);
+
+  return query;
+}
+
+function useRedirectAuthenticated(): boolean {
+  const currentUser = useAuthSession();
+  const [, setLocation] = useLocation();
+
+  useEffect(() => {
+    if (currentUser.data) {
+      setLocation(currentUser.data.role === 'admin' ? '/admin/dashboard' : '/member/dashboard');
+    }
+  }, [currentUser.data, setLocation]);
+
+  return Boolean(currentUser.data);
+}
+function useSignOut() {
+  const logoutMutation = useLogout();
+  const qc = useQueryClient();
+  const [, setLocation] = useLocation();
+
+  return async () => {
+    void qc.cancelQueries({ queryKey: getGetCurrentUserQueryKey() });
+    try {
+      await logoutMutation.mutateAsync();
+    } catch {
+      // Clear local session even if the server request fails
+    } finally {
+      clearStoredAuthSession();
+      qc.clear();
+      qc.setQueryData(getGetCurrentUserQueryKey(), null);
+      setLocation('/login');
+    }
+  };
+}
 const logo = logoAsset;
 
 type Theme = 'light' | 'dark';
@@ -182,6 +349,170 @@ const PasswordField = ({ label, ...props }: { label: string } & React.InputHTMLA
 const TextAreaField = ({ label, ...props }: { label: string } & React.TextareaHTMLAttributes<HTMLTextAreaElement>) => (
   <label className="grid gap-2 text-sm font-semibold text-foreground">{label}<textarea {...props} className="min-h-28 rounded-lg border border-input bg-card px-3.5 py-3 font-normal outline-none ring-primary/20 placeholder:text-muted-foreground focus:ring-4" /></label>
 );
+
+function CategoryInput({
+  label = 'Category',
+  value,
+  onChange,
+  categories,
+  placeholder = 'Choose or write a category…',
+  required = false,
+  helperText,
+  testId,
+}: {
+  label?: string;
+  value: string;
+  onChange: (value: string) => void;
+  categories: string[];
+  placeholder?: string;
+  required?: boolean;
+  helperText?: string;
+  testId?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [filtering, setFiltering] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleOutside = (event: MouseEvent | TouchEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setOpen(false);
+        setFiltering(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+    };
+  }, [open]);
+
+  const uniqueOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const item of categories) {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const lower = trimmed.toLocaleLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        list.push(trimmed);
+      }
+    }
+    return list;
+  }, [categories]);
+
+  const trimmedValue = value.trim();
+  const filteredOptions = useMemo(() => {
+    if (!filtering || !trimmedValue) return uniqueOptions;
+    const q = trimmedValue.toLocaleLowerCase();
+    return uniqueOptions.filter((opt) => opt.toLocaleLowerCase().includes(q));
+  }, [filtering, trimmedValue, uniqueOptions]);
+
+  const hasExactMatch = Boolean(
+    trimmedValue &&
+      uniqueOptions.some((opt) => opt.toLocaleLowerCase() === trimmedValue.toLocaleLowerCase()),
+  );
+
+  return (
+    <div ref={containerRef} className="relative grid gap-2 text-sm font-semibold text-foreground">
+      <label className="grid gap-2">
+        {label}
+        <div className="relative flex items-center">
+          <input
+            type="text"
+            value={value}
+            onFocus={() => {
+              setOpen(true);
+              setFiltering(false);
+            }}
+            onChange={(e) => {
+              onChange(e.target.value);
+              setOpen(true);
+              setFiltering(true);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                setOpen(false);
+                setFiltering(false);
+              }
+            }}
+            placeholder={placeholder}
+            required={required}
+            minLength={required ? 2 : undefined}
+            maxLength={80}
+            autoComplete="off"
+            data-testid={testId}
+            className="h-11 w-full cursor-text touch-manipulation rounded-lg border border-input bg-card pl-3.5 pr-10 font-normal outline-none ring-primary/20 placeholder:text-muted-foreground focus-visible:ring-4 focus-visible:ring-primary/20"
+          />
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="Toggle category choices"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              setOpen((prev) => !prev);
+              setFiltering(false);
+            }}
+            className="absolute right-2 rounded-md p-1.5 text-muted-foreground transition hover:bg-secondary hover:text-foreground"
+          >
+            <ChevronDown size={16} className={`transition-transform ${open ? 'rotate-180' : ''}`} />
+          </button>
+        </div>
+      </label>
+
+      {open && (
+        <div className="absolute left-0 right-0 top-[calc(100%+4px)] z-40 max-h-56 overflow-y-auto rounded-xl border border-border bg-card p-1.5 shadow-xl">
+          {filteredOptions.map((option) => {
+            const active = option.toLocaleLowerCase() === trimmedValue.toLocaleLowerCase();
+            return (
+              <button
+                key={option}
+                type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  onChange(option);
+                  setOpen(false);
+                  setFiltering(false);
+                }}
+                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm font-normal transition ${
+                  active ? 'bg-primary text-primary-foreground font-semibold' : 'text-foreground hover:bg-secondary'
+                }`}
+              >
+                <span className="truncate">{option}</span>
+                {active && <Check size={14} className="shrink-0" />}
+              </button>
+            );
+          })}
+          {trimmedValue.length >= 2 && !hasExactMatch && (
+            <button
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                onChange(trimmedValue);
+                setOpen(false);
+                setFiltering(false);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm font-semibold text-primary hover:bg-secondary transition"
+            >
+              <Plus size={14} className="shrink-0" />
+              <span className="truncate">Use custom category: "{trimmedValue}"</span>
+            </button>
+          )}
+          {filteredOptions.length === 0 && trimmedValue.length < 2 && (
+            <div className="px-3 py-2 text-xs font-normal text-muted-foreground">
+              Type at least 2 characters to create a new category.
+            </div>
+          )}
+        </div>
+      )}
+
+      {helperText && <span className="text-xs font-normal text-muted-foreground">{helperText}</span>}
+    </div>
+  );
+}
 type UploadPurpose = 'cover' | 'book' | 'study-note';
 async function uploadLibraryFile(file: File, purpose: UploadPurpose) {
   const mimeByExtension: Record<string, string> = {
@@ -193,9 +524,8 @@ async function uploadLibraryFile(file: File, purpose: UploadPurpose) {
   const contentType = mimeByExtension[extension] || file.type || 'application/octet-stream';
   const maxCoverSize = 50 * 1024 * 1024;
   if (purpose === 'cover' && file.size > maxCoverSize) throw new Error('Cover images must be 50 MB or smaller.');
-  const request = await fetch('/api/storage/uploads/request-url', {
+  const request = await authedFetch('/api/storage/uploads/request-url', {
     method: 'POST',
-    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: file.name, size: file.size, contentType, purpose }),
   });
@@ -208,7 +538,7 @@ async function uploadLibraryFile(file: File, purpose: UploadPurpose) {
     : uploadURL;
   let uploaded: globalThis.Response;
   try {
-    uploaded = await fetch(uploadTarget, {
+    uploaded = await (isProxyUpload ? authedFetch : fetch)(uploadTarget, {
       method: 'PUT',
       credentials: isProxyUpload ? 'include' : 'omit',
       body: file,
@@ -245,13 +575,7 @@ function resolveStudyNoteFileUrl(noteId: number, download = false): string {
   return `/api/study-notes/${noteId}/file${download ? '?download=1' : ''}`;
 }
 const Logo = ({ dark = false, href }: { dark?: boolean; href?: string }) => {
-  const current = useGetCurrentUser({
-    query: {
-      queryKey: getGetCurrentUserQueryKey(),
-      retry: false,
-      refetchOnWindowFocus: false,
-    },
-  });
+  const current = useAuthSession({ refetchOnWindowFocus: false });
 
   const targetHref = href || (
     current.data
@@ -380,6 +704,7 @@ function PublicNav() {
 }
 
 function Home() {
+  const isRedirecting = useRedirectAuthenticated();
   const booksQuery = useListBooks();
   const categoriesQuery = useListCategories();
   const books = Array.isArray(booksQuery.data) ? booksQuery.data : [];
@@ -406,6 +731,10 @@ function Home() {
     }
     return selected;
   }, [books]);
+
+  if (isRedirecting) {
+    return null;
+  }
 
   return (
     <div className="noise min-h-[100dvh] overflow-x-hidden">
@@ -628,10 +957,15 @@ function AuthShell({ children, eyebrow, title, detail }: { children: ReactNode; 
 
 function Login() {
   const [, setLocation] = useLocation();
+  const isRedirecting = useRedirectAuthenticated();
   const login = useLogin();
   const qc = useQueryClient();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+
+  if (isRedirecting) {
+    return null;
+  }
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -640,7 +974,9 @@ function Login() {
       { data: { email: cleanEmail, password } },
       {
         onSuccess: (data) => {
+          const token = (data as { token?: string }).token;
           qc.clear();
+          persistAuthSession(data.user, token);
           qc.setQueryData(getGetCurrentUserQueryKey(), data.user);
           setLocation(data.user.role === 'admin' ? '/admin/dashboard' : '/member/dashboard');
         },
@@ -693,12 +1029,17 @@ function Login() {
 
 function Register() {
   const [, setLocation] = useLocation();
+  const isRedirecting = useRedirectAuthenticated();
   const register = useRegister();
   const queryClient = useQueryClient();
   const [form, setForm] = useState({ name: '', email: '', password: '', phone: '', department: '', schoolYear: 'Year 1' });
   const update = (key: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setForm(current => ({ ...current, [key]: e.target.value }));
 
   const [validationError, setValidationError] = useState('');
+
+  if (isRedirecting) {
+    return null;
+  }
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -748,7 +1089,11 @@ function Register() {
       { data: cleanData },
       {
         onSuccess: (data: any) => {
+          const token = data?.token as string | undefined;
           queryClient.clear();
+          if (data?.user) {
+            persistAuthSession(data.user, token);
+          }
           queryClient.setQueryData(getGetCurrentUserQueryKey(), data?.user);
           setLocation(data?.user?.role === 'admin' ? '/admin/dashboard' : '/member/dashboard');
         },
@@ -1313,7 +1658,7 @@ function AccountSecuritySection({ user }: { user?: User }) {
 
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/change-password', {
+      const res = await authedFetch('/api/auth/change-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ currentPassword, newPassword }),
@@ -1398,9 +1743,7 @@ function AccountSecuritySection({ user }: { user?: User }) {
 }
 
 function ProfileModal({ user, open, onOpenChange }: { user?: User; open: boolean; onOpenChange: (open: boolean) => void }) {
-  const [, setLocation] = useLocation();
-  const logout = useLogout();
-  const qc = useQueryClient();
+  const signOut = useSignOut();
   const [tab, setTab] = useState<'profile' | 'security'>('profile');
   const { canInstall, installApp } = usePwaInstall();
 
@@ -1480,13 +1823,7 @@ function ProfileModal({ user, open, onOpenChange }: { user?: User; open: boolean
               type="button"
               onClick={() => {
                 onOpenChange(false);
-                logout.mutate(undefined, {
-                  onSuccess: () => {
-                    qc.clear();
-                    qc.setQueryData(getGetCurrentUserQueryKey(), null);
-                    setLocation('/login');
-                  },
-                });
+                void signOut();
               }}
               className="inline-flex items-center gap-1.5 text-xs font-bold text-destructive hover:underline py-2 px-3 rounded-lg hover:bg-destructive/10 transition"
             >
@@ -1582,11 +1919,10 @@ function BottomTabBar({ admin, preview = false }: { admin: boolean; preview?: bo
 function AuthenticatedLayout({ children, admin = false, preview = false }: { children: ReactNode; admin?: boolean; preview?: boolean }) {
   const [profileOpen, setProfileOpen] = useState(false);
   const path = window.location.pathname;
-  const current = useGetCurrentUser({ query: { enabled: !preview && (path.startsWith('/member') || path.startsWith('/admin')), queryKey: getGetCurrentUserQueryKey() } });
+  const current = useAuthSession({ enabled: !preview && (path.startsWith('/member') || path.startsWith('/admin')) });
   const user = preview ? (admin ? previewAdmin : previewMember) : current.data;
-  const logout = useLogout();
-  const qc = useQueryClient();
-  const [location, setLocation] = useLocation();
+  const signOut = useSignOut();
+  const [location] = useLocation();
   const links = getNavLinks(admin, preview);
 
   return (
@@ -1648,15 +1984,7 @@ function AuthenticatedLayout({ children, admin = false, preview = false }: { chi
             {!preview && (
               <button
                 type="button"
-                onClick={() =>
-                  logout.mutate(undefined, {
-                    onSuccess: () => {
-                      qc.clear();
-                      qc.setQueryData(getGetCurrentUserQueryKey(), null);
-                      setLocation('/login');
-                    },
-                  })
-                }
+                onClick={() => { void signOut(); }}
                 title="Sign out"
                 data-testid="button-sign-out"
                 className="text-muted-foreground hover:text-foreground p-2 rounded-lg transition hover:bg-secondary touch-target shrink-0"
@@ -2052,9 +2380,8 @@ function BookDetail() {
     if (!window.confirm('Cancel your borrowing request for this book?')) return;
     setCancelling(true);
     try {
-      const res = await fetch(`/api/borrowing-requests/${pendingReq.id}`, {
+      const res = await authedFetch(`/api/borrowing-requests/${pendingReq.id}`, {
         method: 'DELETE',
-        credentials: 'include',
       });
       if (!res.ok && res.status !== 404) {
         throw new Error('Failed to cancel request');
@@ -2400,9 +2727,8 @@ function MemberBorrowings() {
     if (!window.confirm('Cancel this borrowing request?')) return;
     setCancellingId(requestId);
     try {
-      const res = await fetch(`/api/borrowing-requests/${requestId}`, {
+      const res = await authedFetch(`/api/borrowing-requests/${requestId}`, {
         method: 'DELETE',
-        credentials: 'include',
       });
       if (!res.ok && res.status !== 404) {
         throw new Error('Failed to cancel request');
@@ -2421,9 +2747,8 @@ function MemberBorrowings() {
     if (!window.confirm('Submit return for this book? The steward will confirm receipt and restore availability.')) return;
     setReturningId(borrowingId);
     try {
-      const res = await fetch(`/api/borrowings/${borrowingId}/return`, {
+      const res = await authedFetch(`/api/borrowings/${borrowingId}/return`, {
         method: 'PUT',
-        credentials: 'include',
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -2582,7 +2907,7 @@ function MemberBorrowings() {
 
 function Profile() {
   const { lang } = useLang();
-  const user = useGetCurrentUser({ query: { queryKey: getGetCurrentUserQueryKey() } });
+  const user = useAuthSession();
   const profile = user.data;
 
   return (
@@ -2682,11 +3007,10 @@ function AdminBooks() {
   const handleUpdateAvailability = async (bookId: number, target: number, total: number) => {
     const clamped = Math.max(0, Math.min(total, target));
     try {
-      const res = await fetch(`/api/books/${bookId}/availability`, {
+      const res = await authedFetch(`/api/books/${bookId}/availability`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ available: clamped }),
-        credentials: 'include',
       });
       if (!res.ok) throw new Error('Failed to update availability');
       await query.refetch();
@@ -2719,6 +3043,10 @@ function AdminBooks() {
     setUploadError('');
     setUploading(true);
     try {
+      const category = form.category.trim();
+      if (category.length < 2) {
+        throw new Error('Choose an existing category or enter a category name (at least 2 characters).');
+      }
       if (form.type === 'softcopy' && !bookFile && !form.fileUrl) {
         throw new Error('A softcopy book requires a file. Please upload the book file (PDF, EPUB, or Word document) before saving.');
       }
@@ -2728,6 +3056,7 @@ function AdminBooks() {
         : null;
       const data = {
         ...form,
+        category,
         total: Number(form.total),
         year: form.year ? Number(form.year) : null,
         coverUrl,
@@ -2738,6 +3067,8 @@ function AdminBooks() {
         setFormOpen(false);
         setCoverFile(null);
         setBookFile(null);
+        void client.invalidateQueries({ queryKey: getListBooksQueryKey() });
+        void client.invalidateQueries({ queryKey: getListCategoriesQueryKey() });
         query.refetch();
       };
       if (editing) update.mutate({ id: editing.id, data }, { onSuccess: done });
@@ -2749,6 +3080,7 @@ function AdminBooks() {
     }
   };
   const busy = uploading || create.isPending || update.isPending;
+  const categoryOptions = (Array.isArray(cats.data) ? cats.data : []).map(c => c.name);
   return <AuthenticatedLayout admin>
     <PageHeading eyebrow="Collection management" title="Books" detail="Add, update, and care for the collection." action={<Button onClick={() => openForm()} data-testid="button-add-book"><Plus size={17} />Add a book</Button>} />
     {formOpen && <form onSubmit={submit} className="mb-7 grid gap-4 rounded-2xl border border-primary/20 bg-secondary/35 p-5 md:grid-cols-2">
@@ -2764,11 +3096,16 @@ function AdminBooks() {
         </select>
         <span className="text-xs font-normal text-muted-foreground">Choose Softcopy to attach the full book as a PDF or eBook file.</span>
       </label>
-      <label className="grid gap-2 text-sm font-semibold">Category
-        <select value={form.category} onChange={e => setForm({ ...form, category: e.target.value })} required className="h-11 rounded-lg border border-input bg-card px-3" data-testid="select-admin-book-category">
-          <option value="">Choose a category</option>{(Array.isArray(cats.data) ? cats.data : []).map(c => <option key={c.id} value={c.name}>{c.name}</option>)}
-        </select>
-      </label>
+      <CategoryInput
+        label="Category"
+        value={form.category}
+        onChange={category => setForm({ ...form, category })}
+        categories={categoryOptions}
+        placeholder="Choose or write a category…"
+        required
+        helperText="Pick an existing category or type a new one directly."
+        testId="select-admin-book-category"
+      />
       <Field label="Total copies" type="number" min="0" value={form.total} onChange={e => setForm({ ...form, total: e.target.value })} required data-testid="input-book-total" />
       <Field label="Year" type="number" value={form.year} onChange={e => setForm({ ...form, year: e.target.value })} data-testid="input-book-year" />
       <div className="md:col-span-2"><TextAreaField label="Description" value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} required data-testid="textarea-book-description" /></div>
@@ -2837,7 +3174,7 @@ function AdminCategories() {
 }
 
 function AdminMembers() {
-  const user = useGetCurrentUser({ query: { queryKey: getGetCurrentUserQueryKey() } });
+  const user = useAuthSession();
   return <AuthenticatedLayout admin><PageHeading eyebrow="Community" title="Members" detail="A quick view of the people learning with this library." /><div className="rounded-2xl border border-border bg-card p-6"><div className="flex items-center gap-4"><span className="flex h-14 w-14 items-center justify-center rounded-full bg-secondary text-xl font-bold text-primary">{user.data?.name?.slice(0, 1) ?? 'H'}</span><div><div className="font-serif text-xl font-bold">{user.data?.name ?? 'Current member'}</div><div className="text-sm text-muted-foreground">{user.data?.email ?? 'Member directory is available to administrators.'}</div></div><Status tone="good">Active</Status></div><div className="mt-7 grid gap-4 border-t border-border pt-6 sm:grid-cols-3"><div><div className="text-xs uppercase tracking-wider text-muted-foreground">Role</div><div className="mt-1 font-semibold">{user.data?.role ?? 'member'}</div></div><div><div className="text-xs uppercase tracking-wider text-muted-foreground">Department</div><div className="mt-1 font-semibold">{user.data?.department ?? 'Not set'}</div></div><div><div className="text-xs uppercase tracking-wider text-muted-foreground">School year</div><div className="mt-1 font-semibold">{user.data?.schoolYear ?? 'Not set'}</div></div></div></div><div className="mt-5 rounded-xl border border-dashed border-border p-5 text-sm text-muted-foreground"><Users size={18} className="mb-2 text-primary" />Member directory actions will appear here as the stewardship API grows.</div></AuthenticatedLayout>;
 }
 
@@ -2868,9 +3205,8 @@ function AdminRequests() {
     if (!window.confirm('Confirm return for this book? This will mark the record as returned and automatically restore the book availability (+1) for other members.')) return;
     setConfirmingId(borrowingId);
     try {
-      const res = await fetch(`/api/borrowings/${borrowingId}/confirm-return`, {
+      const res = await authedFetch(`/api/borrowings/${borrowingId}/confirm-return`, {
         method: 'PUT',
-        credentials: 'include',
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -2898,11 +3234,10 @@ function AdminRequests() {
     setApproving(true);
     setApproveError('');
     try {
-      const res = await fetch(`/api/borrowing-requests/${approvingRequest.id}/approve`, {
+      const res = await authedFetch(`/api/borrowing-requests/${approvingRequest.id}/approve`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ days }),
-        credentials: 'include',
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -3165,9 +3500,8 @@ function AdminNotes() {
     if (!window.confirm('Delete this study note and its attached document permanently?')) return;
     setDeletingId(id);
     try {
-      const res = await fetch(`/api/study-notes/${id}`, {
+      const res = await authedFetch(`/api/study-notes/${id}`, {
         method: 'DELETE',
-        credentials: 'include',
       });
       if (!res.ok && res.status !== 404) {
         throw new Error('Failed to delete study note');
@@ -3261,7 +3595,7 @@ function useListQuestions() {
   return useQuery<QuestionItem[]>({
     queryKey: ['questions'],
     queryFn: async () => {
-      const res = await fetch('/api/questions', { credentials: 'include' });
+      const res = await authedFetch('/api/questions');
       if (!res.ok) throw new Error('Failed to load questions');
       return res.json();
     },
@@ -3272,10 +3606,9 @@ function useCreateQuestion() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (data: { category?: string; question: string; details?: string }) => {
-      const res = await fetch('/api/questions', {
+      const res = await authedFetch('/api/questions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify(data),
       });
       if (!res.ok) {
@@ -3294,10 +3627,9 @@ function useReplyQuestion() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async ({ id, answer }: { id: number; answer: string }) => {
-      const res = await fetch(`/api/questions/${id}/reply`, {
+      const res = await authedFetch(`/api/questions/${id}/reply`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({ answer }),
       });
       if (!res.ok) {
@@ -3316,9 +3648,8 @@ function useDeleteQuestion() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (id: number) => {
-      const res = await fetch(`/api/questions/${id}`, {
+      const res = await authedFetch(`/api/questions/${id}`, {
         method: 'DELETE',
-        credentials: 'include',
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -3333,7 +3664,8 @@ function useDeleteQuestion() {
 }
 
 function MemberQuestions() {
-  const currentUser = useGetCurrentUser({ query: { queryKey: getGetCurrentUserQueryKey() } });
+  const currentUser = useAuthSession();
+  const categoriesQuery = useListCategories();
   const questionsQuery = useListQuestions();
   const createQuestion = useCreateQuestion();
   const deleteQuestion = useDeleteQuestion();
@@ -3341,6 +3673,7 @@ function MemberQuestions() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'my' | 'all'>('my');
   const [form, setForm] = useState({
+    category: 'Bible Question',
     question: '',
   });
   const [errorMsg, setErrorMsg] = useState('');
@@ -3358,11 +3691,11 @@ function MemberQuestions() {
     setErrorMsg('');
     createQuestion.mutate({
       question: form.question.trim(),
-      category: 'Bible Question',
+      category: form.category.trim() || 'Bible Question',
     }, {
       onSuccess: () => {
         setDialogOpen(false);
-        setForm({ question: '' });
+        setForm({ category: 'Bible Question', question: '' });
       },
       onError: (err) => {
         setErrorMsg(err instanceof Error ? err.message : 'Could not submit your question.');
@@ -3424,11 +3757,25 @@ function MemberQuestions() {
             Your question will be sent directly to the fellowship stewards. Once answered, you'll find the response here.
           </DialogDescription>
           <form onSubmit={handleSubmit} className="mt-4 space-y-4">
+            <CategoryInput
+              label="Category"
+              value={form.category}
+              onChange={category => setForm(f => ({ ...f, category }))}
+              categories={[
+                'Bible Question',
+                'Doctrine & Theology',
+                'Christian Living',
+                'Prayer & Fellowship',
+                ...(Array.isArray(categoriesQuery.data) ? categoriesQuery.data.map(c => c.name) : []),
+              ]}
+              placeholder="Choose or write a category…"
+              testId="select-question-category"
+            />
             <TextAreaField
               label="Question"
               placeholder="Include any verses, specific situations, or background details..."
               value={form.question}
-              onChange={e => setForm({ question: e.target.value })}
+              onChange={e => setForm(f => ({ ...f, question: e.target.value }))}
               required
               data-testid="textarea-question-text"
             />
@@ -3790,15 +4137,34 @@ function AdminQuestions() {
 }
 
 function ProtectedArea({ role, children }: { role: User['role']; children: ReactNode }) {
-  const current = useGetCurrentUser({ query: { queryKey: getGetCurrentUserQueryKey(), retry: false } });
+  const current = useAuthSession();
   const [, setLocation] = useLocation();
+  const unauthorized = current.isError && isUnauthorizedError(current.error);
+
   useEffect(() => {
-    if (current.isError) setLocation('/login');
-    else if (current.data && current.data.role !== role) {
+    if (unauthorized || (!current.isLoading && !current.isError && !current.data)) {
+      setLocation('/login');
+    } else if (current.data && current.data.role !== role) {
       setLocation(current.data.role === 'admin' ? '/admin/dashboard' : '/member/dashboard');
     }
-  }, [current.data, current.isError, role, setLocation]);
-  if (current.isLoading || current.isError || !current.data || current.data.role !== role) {
+  }, [current.data, current.isError, current.isLoading, role, setLocation, unauthorized]);
+
+  if (!current.data && current.isError && !unauthorized) {
+    return (
+      <div className="flex min-h-[100dvh] items-center justify-center px-5">
+        <div className="max-w-sm w-full space-y-3">
+          <ErrorState retry={() => { void current.refetch(); }} />
+          <div className="text-center">
+            <Link href="/login" className="text-xs font-semibold text-primary hover:underline">
+              Sign in with another account
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (current.isLoading || unauthorized || !current.data || current.data.role !== role) {
     return <div className="flex min-h-[100dvh] items-center justify-center px-5 text-sm text-muted-foreground" data-testid="status-auth-check">Checking your account…</div>;
   }
   return <>{children}</>;
