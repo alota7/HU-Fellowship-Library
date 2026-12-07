@@ -25,6 +25,32 @@ import logoAsset from '@/assets/hu-logo.png';
 
 const AUTH_TOKEN_KEY = 'hu_session_token';
 const AUTH_USER_KEY = 'hu_auth_user';
+const LAST_ROUTE_KEY = 'hu_last_route';
+
+function getStoredLastRoute(role: User['role']): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const saved = window.localStorage.getItem(LAST_ROUTE_KEY);
+    if (!saved) return null;
+    const prefix = role === 'admin' ? '/admin/' : '/member/';
+    return saved.startsWith(prefix) ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function setStoredLastRoute(route: string | null) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (route && (route.startsWith('/member/') || route.startsWith('/admin/'))) {
+      window.localStorage.setItem(LAST_ROUTE_KEY, route);
+    } else if (route === null) {
+      window.localStorage.removeItem(LAST_ROUTE_KEY);
+    }
+  } catch {
+    // Ignore storage access restrictions
+  }
+}
 
 function getStoredSessionToken(): string | null {
   if (typeof window === 'undefined') return null;
@@ -86,6 +112,7 @@ function persistAuthSession(user: User, token?: string | null) {
 function clearStoredAuthSession() {
   setStoredSessionToken(null);
   setStoredAuthUser(null);
+  setStoredLastRoute(null);
 }
 
 function isUnauthorizedError(error: unknown): boolean {
@@ -166,11 +193,179 @@ function useRedirectAuthenticated(): boolean {
 
   useEffect(() => {
     if (currentUser.data) {
-      setLocation(currentUser.data.role === 'admin' ? '/admin/dashboard' : '/member/dashboard');
+      const fallback = currentUser.data.role === 'admin' ? '/admin/dashboard' : '/member/dashboard';
+      const target = getStoredLastRoute(currentUser.data.role) || fallback;
+      setLocation(target, { replace: true });
     }
   }, [currentUser.data, setLocation]);
 
   return Boolean(currentUser.data);
+}
+
+type ReaderOpenOptions = {
+  idKey: string;
+  title: string;
+  openJsonUrl: string;
+  downloadJsonUrl: string;
+  fallbackOpenUrl: string;
+  fallbackDownloadUrl: string;
+};
+
+type ReaderDownloadOptions = {
+  idKey: string;
+  downloadJsonUrl: string;
+  fallbackDownloadUrl: string;
+  filename?: string;
+};
+
+type ActiveReaderDoc = ReaderOpenOptions & {
+  openUrl: string;
+  filename?: string;
+};
+
+const DocumentReaderContext = createContext<{
+  openDocument: (opts: ReaderOpenOptions) => Promise<void>;
+  downloadDocument: (opts: ReaderDownloadOptions) => Promise<void>;
+  busyKey: string | null;
+}>({
+  openDocument: async () => undefined,
+  downloadDocument: async () => undefined,
+  busyKey: null,
+});
+
+const useDocumentReader = () => useContext(DocumentReaderContext);
+
+function DocumentReaderProvider({ children }: { children: ReactNode }) {
+  const [activeDoc, setActiveDoc] = useState<ActiveReaderDoc | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const pushedHistoryRef = useRef(false);
+
+  const resolveSignedFile = async (jsonUrl: string, fallbackUrl: string): Promise<{ url: string; filename?: string }> => {
+    try {
+      const res = await authedFetch(jsonUrl);
+      if (res.ok) {
+        const data = await res.json().catch(() => null) as { url?: string; filename?: string } | null;
+        if (data?.url) {
+          return { url: data.url, filename: data.filename };
+        }
+      }
+    } catch {
+      // Fall back to direct URL if JSON presign endpoint fails
+    }
+    return { url: fallbackUrl };
+  };
+
+  useEffect(() => {
+    if (!activeDoc) return;
+    const onPopState = () => {
+      pushedHistoryRef.current = false;
+      setActiveDoc(null);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [activeDoc]);
+
+  const closeReader = () => {
+    if (pushedHistoryRef.current && window.history.state?.logosReader) {
+      pushedHistoryRef.current = false;
+      window.history.back();
+    } else {
+      setActiveDoc(null);
+    }
+  };
+
+  const openDocument = async (opts: ReaderOpenOptions) => {
+    setBusyKey(opts.idKey);
+    try {
+      const { url, filename } = await resolveSignedFile(opts.openJsonUrl, opts.fallbackOpenUrl);
+      if (!window.history.state?.logosReader) {
+        window.history.pushState({ logosReader: true }, '');
+        pushedHistoryRef.current = true;
+      }
+      setActiveDoc({ ...opts, openUrl: url, filename });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const downloadDocument = async (opts: ReaderDownloadOptions) => {
+    setBusyKey(opts.idKey);
+    try {
+      const { url, filename } = await resolveSignedFile(opts.downloadJsonUrl, opts.fallbackDownloadUrl);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename || opts.filename || 'document';
+      link.rel = 'noopener noreferrer';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  return (
+    <DocumentReaderContext.Provider value={{ openDocument, downloadDocument, busyKey }}>
+      {children}
+      {activeDoc && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col bg-background"
+          role="dialog"
+          aria-modal="true"
+          aria-label={activeDoc.title}
+          data-testid="modal-document-reader"
+        >
+          <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3 sm:px-5">
+            <div className="flex min-w-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={closeReader}
+                data-testid="button-reader-back"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-secondary px-3 py-2 text-xs font-bold text-foreground hover:bg-secondary/80 touch-target shrink-0"
+              >
+                <ArrowLeft size={15} /> Back
+              </button>
+              <span className="truncate font-serif text-sm font-bold text-foreground">{activeDoc.title}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <a
+                href={activeDoc.openUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-2 text-xs font-semibold text-foreground hover:bg-secondary touch-target"
+                title="Open in phone browser or PDF app"
+              >
+                <ArrowUpRight size={14} /> <span className="hidden xs:inline sm:inline">Viewer</span>
+              </a>
+              <button
+                type="button"
+                disabled={busyKey === `${activeDoc.idKey}-dl`}
+                onClick={() =>
+                  void downloadDocument({
+                    idKey: `${activeDoc.idKey}-dl`,
+                    downloadJsonUrl: activeDoc.downloadJsonUrl,
+                    fallbackDownloadUrl: activeDoc.fallbackDownloadUrl,
+                    filename: activeDoc.filename || activeDoc.title,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-2 text-xs font-bold text-primary-foreground hover:opacity-95 touch-target"
+              >
+                <Download size={14} /> Download
+              </button>
+            </div>
+          </header>
+          <div className="border-b border-border bg-secondary/50 px-3 py-1.5 text-center text-[11px] text-muted-foreground sm:hidden">
+            If your phone doesn&apos;t preview PDFs inside this screen, tap <strong>Viewer</strong> or <strong>Download</strong> above.
+          </div>
+          <iframe
+            src={activeDoc.openUrl}
+            title={activeDoc.title}
+            className="w-full flex-1 border-0 bg-white"
+          />
+        </div>
+      )}
+    </DocumentReaderContext.Provider>
+  );
 }
 function useSignOut() {
   const logoutMutation = useLogout();
@@ -573,6 +768,28 @@ function resolveBookFileUrl(bookId: number, download = false): string {
 
 function resolveStudyNoteFileUrl(noteId: number, download = false): string {
   return `/api/study-notes/${noteId}/file${download ? '?download=1' : ''}`;
+}
+
+function bookReaderOptions(book: { id: number; title: string }): ReaderOpenOptions {
+  return {
+    idKey: `book-${book.id}`,
+    title: book.title,
+    openJsonUrl: `/api/books/${book.id}/download-url?download=0`,
+    downloadJsonUrl: `/api/books/${book.id}/download-url?download=1`,
+    fallbackOpenUrl: resolveBookFileUrl(book.id, false),
+    fallbackDownloadUrl: resolveBookFileUrl(book.id, true),
+  };
+}
+
+function studyNoteReaderOptions(note: { id: number; title: string }): ReaderOpenOptions {
+  return {
+    idKey: `note-${note.id}`,
+    title: note.title,
+    openJsonUrl: `/api/study-notes/${note.id}/download-url?download=0`,
+    downloadJsonUrl: `/api/study-notes/${note.id}/download-url?download=1`,
+    fallbackOpenUrl: resolveStudyNoteFileUrl(note.id, false),
+    fallbackDownloadUrl: resolveStudyNoteFileUrl(note.id, true),
+  };
 }
 const Logo = ({ dark = false, href }: { dark?: boolean; href?: string }) => {
   const current = useAuthSession({ refetchOnWindowFocus: false });
@@ -2053,33 +2270,27 @@ function MemberDashboard({ preview = false }: { preview?: boolean }) {
   const summary = useGetDashboardSummary({ query: { queryKey: getGetDashboardSummaryQueryKey(), enabled: !preview } });
   const books = useListBooks(undefined, { query: { queryKey: getListBooksQueryKey(), enabled: !preview } });
   const notes = useListStudyNotes(undefined, { query: { queryKey: getListStudyNotesQueryKey(), enabled: !preview } });
-  const categories = useListCategories({ query: { queryKey: getListCategoriesQueryKey(), enabled: !preview } });
   const data = preview ? previewMemberSummary : summary.data;
 
-  // Pick at least 4 popular books ensuring different categories
   const allBooks: Book[] = preview ? previewBooks : (Array.isArray(books.data) ? books.data : []);
   const popularBooks: Book[] = [];
-  const seenCategories = new Set<string>();
+  const seenIds = new Set<number>();
 
-  for (const b of allBooks) {
-    const cat = b.category || 'General';
-    if (!seenCategories.has(cat)) {
-      seenCategories.add(cat);
+  for (const b of allBooks.filter(b => b.featured)) {
+    if (!seenIds.has(b.id)) {
+      seenIds.add(b.id);
       popularBooks.push(b);
     }
   }
-
-  if (popularBooks.length < 4) {
-    for (const b of allBooks) {
-      if (!popularBooks.some(p => p.id === b.id)) {
-        popularBooks.push(b);
-        if (popularBooks.length >= 4) break;
-      }
+  for (const b of allBooks) {
+    if (!seenIds.has(b.id)) {
+      seenIds.add(b.id);
+      popularBooks.push(b);
     }
+    if (popularBooks.length >= 6) break;
   }
 
   const latest = popularBooks.slice(0, 6);
-  const totalCategories = preview ? 6 : (Array.isArray(categories.data) ? categories.data.length : 0);
   const action = preview
     ? <Button disabled variant="soft" data-testid="button-preview-browse"><ChevronRight size={16} />Preview only</Button>
     : <Link href="/member/books" data-testid="link-dashboard-browse" className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-bold text-primary-foreground">{t('browse', lang)} <ChevronRight size={16} /></Link>;
@@ -2092,68 +2303,63 @@ function MemberDashboard({ preview = false }: { preview?: boolean }) {
         action={action}
       />
 
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <div className="grid gap-4 sm:grid-cols-2">
         {!preview && summary.isLoading ? (
-          [1, 2, 3].map(i => <Skeleton key={i} className="h-36" />)
+          [1, 2].map(i => <Skeleton key={i} className="h-36" />)
         ) : (
           <>
             <Metric label={lang === 'am' ? 'በስብስቡ ውስጥ መጻሕፍት' : 'Books in collection'} value={data?.books ?? 0} icon={BookOpen} />
             <Metric label={lang === 'am' ? 'የጥናት ማስታወሻዎች' : 'Study notes & guides'} value={data?.studyNotes ?? (preview ? 9 : notes.data?.length ?? 0)} icon={FileText} />
-            <Metric label={lang === 'am' ? 'የመጽሐፍ ምድቦች' : 'Book categories'} value={totalCategories} icon={FolderOpen} />
           </>
         )}
       </div>
 
-      <div className="mt-8 grid gap-6 xl:grid-cols-[1.35fr_.65fr]">
-        <section className="rounded-2xl border border-border bg-card p-6">
-          <div className="flex items-center justify-between">
+      <div className="mt-8 grid gap-6 lg:grid-cols-[minmax(0,28rem)_1fr] lg:items-start">
+        <section className="w-full max-w-md lg:max-w-none rounded-2xl border border-border bg-card p-4 sm:p-5">
+          <div className="flex items-center justify-between gap-2">
             <div>
-              <div className="text-xs font-bold uppercase tracking-[.2em] text-accent">Diverse Categories</div>
-              <h2 className="mt-1 font-serif text-xl sm:text-2xl font-bold">Popular books</h2>
+              <h2 className="font-serif text-lg sm:text-xl font-bold">Popular books</h2>
             </div>
             {preview ? (
-              <span className="text-sm font-semibold text-muted-foreground">Sample shelf</span>
+              <span className="text-xs sm:text-sm font-semibold text-muted-foreground">Sample shelf</span>
             ) : (
-              <Link href="/member/books" data-testid="link-dashboard-books" className="text-sm font-bold text-primary hover:underline">
+              <Link href="/member/books" data-testid="link-dashboard-books" className="text-xs sm:text-sm font-bold text-primary hover:underline shrink-0">
                 See all books
               </Link>
             )}
           </div>
           {!preview && books.isLoading ? (
-            <div className="mt-6 grid gap-3 sm:grid-cols-2">
-              {[1, 2, 3, 4].map(i => <Skeleton key={i} className="h-24" />)}
+            <div className="mt-4 grid gap-2.5 sm:grid-cols-2">
+              {[1, 2, 3, 4].map(i => <Skeleton key={i} className="h-20" />)}
             </div>
           ) : latest.length ? (
-            <div className="mt-6 grid gap-3 sm:grid-cols-2">
+            <div className="mt-4 grid gap-2.5 sm:grid-cols-2">
               {latest.map(book => {
                 const content = (
                   <>
-                    <div className="h-16 w-12 shrink-0 overflow-hidden rounded-md bg-secondary">
+                    <div className="h-14 w-10 shrink-0 overflow-hidden rounded-md bg-secondary">
                       <BookCover book={book} className="h-full w-full" />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <h3 className="truncate font-serif font-bold text-sm sm:text-base">{book.title}</h3>
+                      <h3 className="truncate font-serif font-bold text-sm">{book.title}</h3>
                       <p className="truncate text-xs text-muted-foreground mt-0.5">{book.author}</p>
-                      <span className="inline-block mt-1 text-[10px] font-mono font-semibold uppercase text-primary bg-primary/10 rounded px-1.5 py-0.5">
-                        {book.category}
-                      </span>
                     </div>
-                    {!preview && <ArrowUpRight size={16} className="text-muted-foreground shrink-0" />}
+                    {!preview && <ArrowUpRight size={15} className="text-muted-foreground shrink-0" />}
                   </>
                 );
                 return preview ? (
-                  <div key={book.id} data-testid={`row-preview-book-${Math.abs(book.id)}`} className="flex items-center gap-3.5 rounded-xl border border-border/70 p-3 bg-secondary/20">
+                  <div key={book.id} data-testid={`row-preview-book-${Math.abs(book.id)}`} className="flex items-center gap-2.5 rounded-xl border border-border/70 p-2.5 bg-secondary/20">
                     {content}
                   </div>
                 ) : (
-                  <Link key={book.id} href={`/member/books/${book.id}`} data-testid={`row-dashboard-book-${book.id}`} className="flex items-center gap-3.5 rounded-xl border border-border/70 p-3 hover:border-primary/40 hover:bg-secondary/40 transition">
+                  <Link key={book.id} href={`/member/books/${book.id}`} data-testid={`row-dashboard-book-${book.id}`} className="flex items-center gap-2.5 rounded-xl border border-border/70 p-2.5 hover:border-primary/40 hover:bg-secondary/40 transition">
                     {content}
                   </Link>
                 );
               })}
             </div>
           ) : (
-            <div className="mt-6">
+            <div className="mt-4">
               <EmptyState icon={BookOpen} title="The shelves are quiet" detail="Newly added books will appear here." />
             </div>
           )}
@@ -2361,6 +2567,7 @@ function BookDetail() {
   const params = useParams<{ id: string }>();
   const id = Number(params.id);
   const { lang } = useLang();
+  const { openDocument, downloadDocument, busyKey } = useDocumentReader();
   const book = useGetBook(id);
   const requestsQuery = useListBorrowingRequests();
   const request = useCreateBorrowingRequest();
@@ -2437,24 +2644,34 @@ function BookDetail() {
             {item.type === 'softcopy' ? (
               item.fileUrl ? (
                 <>
-                  <a
-                    href={resolveBookFileUrl(item.id, false)}
-                    target="_blank"
-                    rel="noreferrer"
+                  <button
+                    type="button"
+                    disabled={busyKey === `book-${item.id}`}
+                    onClick={() => void openDocument(bookReaderOptions(item))}
                     data-testid="link-read-online-book"
-                    className="inline-flex items-center gap-2 rounded-lg bg-primary px-5 py-3 text-sm font-bold text-primary-foreground shadow-sm hover:opacity-95"
+                    className="inline-flex items-center gap-2 rounded-lg bg-primary px-5 py-3 text-sm font-bold text-primary-foreground shadow-sm hover:opacity-95 disabled:opacity-60"
                   >
-                    <Eye size={17} />{lang === 'am' ? 'በመስመር ላይ ክፈት' : 'Open online'}
-                  </a>
-                  <a
-                    href={resolveBookFileUrl(item.id, true)}
-                    target="_blank"
-                    rel="noreferrer"
+                    {busyKey === `book-${item.id}` ? <LoaderCircle size={17} className="animate-spin" /> : <Eye size={17} />}
+                    {lang === 'am' ? 'በመስመር ላይ ክፈት' : 'Open online'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyKey === `book-dl-${item.id}`}
+                    onClick={() => {
+                      const opts = bookReaderOptions(item);
+                      void downloadDocument({
+                        idKey: `book-dl-${item.id}`,
+                        downloadJsonUrl: opts.downloadJsonUrl,
+                        fallbackDownloadUrl: opts.fallbackDownloadUrl,
+                        filename: item.title,
+                      });
+                    }}
                     data-testid="link-download-book"
-                    className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-5 py-3 text-sm font-bold text-foreground shadow-sm hover:bg-secondary"
+                    className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-5 py-3 text-sm font-bold text-foreground shadow-sm hover:bg-secondary disabled:opacity-60"
                   >
-                    <Download size={17} />{lang === 'am' ? 'ያውርዱ' : 'Download file'}
-                  </a>
+                    {busyKey === `book-dl-${item.id}` ? <LoaderCircle size={17} className="animate-spin" /> : <Download size={17} />}
+                    {lang === 'am' ? 'ያውርዱ' : 'Download file'}
+                  </button>
                 </>
               ) : (
                 <span className="text-sm text-muted-foreground">Softcopy file is being prepared.</span>
@@ -2511,6 +2728,7 @@ function BookDetail() {
 
 function MemberNotes() {
   const { lang } = useLang();
+  const { openDocument, downloadDocument, busyKey } = useDocumentReader();
   const query = useListStudyNotes();
   const [showForm, setShowForm] = useState(false);
   const [selectedNote, setSelectedNote] = useState<StudyNote | null>(null);
@@ -2678,22 +2896,34 @@ function MemberNotes() {
 
               {selectedNote.fileUrl ? (
                 <div className="flex flex-col gap-2.5">
-                  <a
-                    href={resolveStudyNoteFileUrl(selectedNote.id, false)}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-foreground text-background hover:opacity-90 py-3 text-sm font-bold shadow-md transition"
+                  <button
+                    type="button"
+                    disabled={busyKey === `note-${selectedNote.id}`}
+                    onClick={() => {
+                      const opts = studyNoteReaderOptions(selectedNote);
+                      setSelectedNote(null);
+                      void openDocument(opts);
+                    }}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-foreground text-background hover:opacity-90 py-3 text-sm font-bold shadow-md transition disabled:opacity-60"
                   >
-                    <Eye size={16} /> Open online (PDF/Doc)
-                  </a>
-                  <a
-                    href={resolveStudyNoteFileUrl(selectedNote.id, true)}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-border bg-card hover:bg-secondary py-3 text-sm font-bold text-foreground shadow-sm transition"
+                    {busyKey === `note-${selectedNote.id}` ? <LoaderCircle size={16} className="animate-spin" /> : <Eye size={16} />} Open online (PDF/Doc)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyKey === `note-dl-${selectedNote.id}`}
+                    onClick={() => {
+                      const opts = studyNoteReaderOptions(selectedNote);
+                      void downloadDocument({
+                        idKey: `note-dl-${selectedNote.id}`,
+                        downloadJsonUrl: opts.downloadJsonUrl,
+                        fallbackDownloadUrl: opts.fallbackDownloadUrl,
+                        filename: selectedNote.title,
+                      });
+                    }}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-border bg-card hover:bg-secondary py-3 text-sm font-bold text-foreground shadow-sm transition disabled:opacity-60"
                   >
-                    <Download size={16} /> Download document
-                  </a>
+                    {busyKey === `note-dl-${selectedNote.id}` ? <LoaderCircle size={16} className="animate-spin" /> : <Download size={16} />} Download document
+                  </button>
                 </div>
               ) : (
                 <p className="text-xs text-muted-foreground text-center">No document attached to this study note.</p>
@@ -2984,6 +3214,7 @@ function AdminDashboard({ preview = false }: { preview?: boolean }) {
 }
 
 function AdminBooks() {
+  const { openDocument, downloadDocument } = useDocumentReader();
   const query = useListBooks();
   const cats = useListCategories();
   const create = useCreateBook();
@@ -3129,7 +3360,7 @@ function AdminBooks() {
       {query.data.map(book => <div key={book.id} className="grid gap-3 border-b border-border p-4 last:border-0 sm:grid-cols-[1fr_160px_130px_110px_90px] sm:items-center sm:gap-4 sm:px-5">
         <div className="flex items-center gap-3"><div className="h-12 w-9 shrink-0 overflow-hidden rounded"><BookCover book={book} className="h-full w-full" /></div><div className="min-w-0"><div className="truncate font-serif font-bold">{book.title}</div><div className="truncate text-xs text-muted-foreground">{book.author}</div></div></div>
         <span className="text-sm text-muted-foreground">{book.category}</span><span className="text-xs font-mono uppercase">{book.type}</span>{book.type === 'softcopy' ? <span className="text-xs font-mono text-muted-foreground">—</span> : <div className="flex items-center gap-1.5"><button type="button" onClick={() => handleUpdateAvailability(book.id, book.available - 1, book.total)} disabled={book.available <= 0} className="h-6 w-6 rounded border border-border bg-secondary hover:bg-secondary/80 text-xs font-bold disabled:opacity-30 flex items-center justify-center cursor-pointer shadow-xs" title="Decrease available copies (-1)">-</button><Status tone={book.available ? 'good' : 'bad'}>{book.available}/{book.total}</Status><button type="button" onClick={() => handleUpdateAvailability(book.id, book.available + 1, book.total)} disabled={book.available >= book.total} className="h-6 w-6 rounded border border-border bg-secondary hover:bg-secondary/80 text-xs font-bold disabled:opacity-30 flex items-center justify-center cursor-pointer shadow-xs" title="Increase available copies (+1)">+</button></div>}
-        <div className="flex gap-1">{book.type === 'softcopy' && book.fileUrl && <><a href={resolveBookFileUrl(book.id, false)} target="_blank" rel="noreferrer" title="Open online" className="rounded p-2 text-primary hover:bg-primary/10" data-testid={`link-book-open-${book.id}`}><Eye size={16} /></a><a href={resolveBookFileUrl(book.id, true)} target="_blank" rel="noreferrer" title="Download file" className="rounded p-2 text-primary hover:bg-primary/10" data-testid={`link-book-file-${book.id}`}><Download size={16} /></a></>}<button onClick={() => openForm(book)} title="Edit book" data-testid={`button-edit-book-${book.id}`} className="rounded p-2 text-muted-foreground hover:bg-secondary hover:text-primary"><Pencil size={16} /></button><button onClick={() => { if (window.confirm('Remove this book from the collection?')) del.mutate({ id: book.id }, { onSuccess: () => client.invalidateQueries({ queryKey: getListBooksQueryKey() }) }); }} title="Delete book" data-testid={`button-delete-book-${book.id}`} className="rounded p-2 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"><X size={16} /></button></div>
+        <div className="flex gap-1">{book.type === 'softcopy' && book.fileUrl && <><button type="button" onClick={() => void openDocument(bookReaderOptions(book))} title="Open online" className="rounded p-2 text-primary hover:bg-primary/10" data-testid={`link-book-open-${book.id}`}><Eye size={16} /></button><button type="button" onClick={() => { const opts = bookReaderOptions(book); void downloadDocument({ idKey: `book-dl-${book.id}`, downloadJsonUrl: opts.downloadJsonUrl, fallbackDownloadUrl: opts.fallbackDownloadUrl, filename: book.title }); }} title="Download file" className="rounded p-2 text-primary hover:bg-primary/10" data-testid={`link-book-file-${book.id}`}><Download size={16} /></button></>}<button onClick={() => openForm(book)} title="Edit book" data-testid={`button-edit-book-${book.id}`} className="rounded p-2 text-muted-foreground hover:bg-secondary hover:text-primary"><Pencil size={16} /></button><button onClick={() => { if (window.confirm('Remove this book from the collection?')) del.mutate({ id: book.id }, { onSuccess: () => client.invalidateQueries({ queryKey: getListBooksQueryKey() }) }); }} title="Delete book" data-testid={`button-delete-book-${book.id}`} className="rounded p-2 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"><X size={16} /></button></div>
       </div>)}
     </div> : <EmptyState icon={BookOpen} title="Your collection is empty" detail="Add the first book to give members somewhere to begin." action={<Button onClick={() => openForm()} data-testid="button-empty-add-book"><Plus size={17} />Add a book</Button>} />}
   </AuthenticatedLayout>;
@@ -3474,6 +3705,7 @@ function AdminRequests() {
 }
 
 function AdminNotes() {
+  const { openDocument } = useDocumentReader();
   const query = useListStudyNotes();
   const approve = useApproveStudyNote();
   const reject = useRejectStudyNote();
@@ -3567,7 +3799,7 @@ function AdminNotes() {
         <Button type="button" variant="ghost" onClick={() => setShowForm(false)} data-testid="button-cancel-admin-note">Cancel</Button>
       </div>
     </form>}
-    {query.isLoading ? <div className="grid gap-4 md:grid-cols-2">{[1,2,3,4].map(i => <Skeleton key={i} className="h-40" />)}</div> : query.data?.length ? <div className="grid gap-4 md:grid-cols-2">{query.data.map(note => <div key={note.id} className="rounded-xl border border-border bg-card p-5"><div className="flex items-center justify-between"><Status tone={note.status === 'approved' ? 'good' : note.status === 'pending' ? 'warn' : 'bad'}>{note.status}</Status><span className="text-xs text-muted-foreground">{new Date(note.submittedAt).toLocaleDateString()}</span></div><h3 className="mt-4 font-serif text-xl font-bold">{note.title}</h3><p className="mt-1 text-xs text-muted-foreground">submitted by {note.author} · <span className="uppercase font-mono">{note.type}</span></p><p className="mt-3 line-clamp-2 text-sm leading-6 text-muted-foreground">{note.description}</p>{note.fileUrl && <div className="mt-3"><a href={resolveStudyNoteFileUrl(note.id, false)} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-xs font-bold text-primary hover:underline" data-testid={`link-admin-note-file-${note.id}`}><FileText size={14} /> Review attached PDF / document <ArrowUpRight size={12} /></a></div>}<div className="mt-5 flex flex-wrap gap-2">{note.status === 'pending' && <><Button variant="soft" disabled={approve.isPending} onClick={() => approve.mutate({ id: note.id }, { onSuccess: refresh })} data-testid={`button-approve-note-${note.id}`}><Check size={15} />Approve</Button><Button variant="danger" disabled={reject.isPending} onClick={() => reject.mutate({ id: note.id, data: { reason: 'Needs another review before sharing.' } }, { onSuccess: refresh })} data-testid={`button-reject-note-${note.id}`}><X size={15} />Reject</Button></>}<Button variant="danger" disabled={deletingId === note.id} onClick={() => handleDeleteNote(note.id)} data-testid={`button-delete-note-${note.id}`}>{deletingId === note.id ? <LoaderCircle size={15} className="animate-spin" /> : <X size={15} />}Delete</Button></div></div>)}</div> : <EmptyState icon={FileText} title="No notes to review" detail="New member submissions and summer study materials will appear here." />}
+    {query.isLoading ? <div className="grid gap-4 md:grid-cols-2">{[1,2,3,4].map(i => <Skeleton key={i} className="h-40" />)}</div> : query.data?.length ? <div className="grid gap-4 md:grid-cols-2">{query.data.map(note => <div key={note.id} className="rounded-xl border border-border bg-card p-5"><div className="flex items-center justify-between"><Status tone={note.status === 'approved' ? 'good' : note.status === 'pending' ? 'warn' : 'bad'}>{note.status}</Status><span className="text-xs text-muted-foreground">{new Date(note.submittedAt).toLocaleDateString()}</span></div><h3 className="mt-4 font-serif text-xl font-bold">{note.title}</h3><p className="mt-1 text-xs text-muted-foreground">submitted by {note.author} · <span className="uppercase font-mono">{note.type}</span></p><p className="mt-3 line-clamp-2 text-sm leading-6 text-muted-foreground">{note.description}</p>{note.fileUrl && <div className="mt-3"><button type="button" onClick={() => void openDocument(studyNoteReaderOptions(note))} className="inline-flex items-center gap-1.5 text-xs font-bold text-primary hover:underline" data-testid={`link-admin-note-file-${note.id}`}><FileText size={14} /> Review attached PDF / document <ArrowUpRight size={12} /></button></div>}<div className="mt-5 flex flex-wrap gap-2">{note.status === 'pending' && <><Button variant="soft" disabled={approve.isPending} onClick={() => approve.mutate({ id: note.id }, { onSuccess: refresh })} data-testid={`button-approve-note-${note.id}`}><Check size={15} />Approve</Button><Button variant="danger" disabled={reject.isPending} onClick={() => reject.mutate({ id: note.id, data: { reason: 'Needs another review before sharing.' } }, { onSuccess: refresh })} data-testid={`button-reject-note-${note.id}`}><X size={15} />Reject</Button></>}<Button variant="danger" disabled={deletingId === note.id} onClick={() => handleDeleteNote(note.id)} data-testid={`button-delete-note-${note.id}`}>{deletingId === note.id ? <LoaderCircle size={15} className="animate-spin" /> : <X size={15} />}Delete</Button></div></div>)}</div> : <EmptyState icon={FileText} title="No notes to review" detail="New member submissions and summer study materials will appear here." />}
   </AuthenticatedLayout>;
 }
 
@@ -4138,16 +4370,23 @@ function AdminQuestions() {
 
 function ProtectedArea({ role, children }: { role: User['role']; children: ReactNode }) {
   const current = useAuthSession();
-  const [, setLocation] = useLocation();
+  const [location, setLocation] = useLocation();
   const unauthorized = current.isError && isUnauthorizedError(current.error);
 
   useEffect(() => {
     if (unauthorized || (!current.isLoading && !current.isError && !current.data)) {
-      setLocation('/login');
+      setLocation('/login', { replace: true });
     } else if (current.data && current.data.role !== role) {
-      setLocation(current.data.role === 'admin' ? '/admin/dashboard' : '/member/dashboard');
+      setLocation(current.data.role === 'admin' ? '/admin/dashboard' : '/member/dashboard', { replace: true });
     }
   }, [current.data, current.isError, current.isLoading, role, setLocation, unauthorized]);
+
+  useEffect(() => {
+    if (current.data && current.data.role === role) {
+      const currentPath = `${window.location.pathname}${window.location.search}`;
+      setStoredLastRoute(currentPath);
+    }
+  }, [current.data, role, location]);
 
   if (!current.data && current.isError && !unauthorized) {
     return (
@@ -4228,7 +4467,9 @@ function App() {
     <QueryClientProvider client={queryClient}>
       <ThemeContext.Provider value={{ theme, toggleTheme, setTheme }}>
         <TooltipProvider>
-          <Router />
+          <DocumentReaderProvider>
+            <Router />
+          </DocumentReaderProvider>
           <Toaster />
         </TooltipProvider>
       </ThemeContext.Provider>

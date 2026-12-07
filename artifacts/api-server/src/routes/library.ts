@@ -1268,27 +1268,40 @@ router.get("/study-notes", async (req, res) => {
   );
 });
 
-/**
- * GET /study-notes/:id/file
- * Authorized-only endpoint for viewing or downloading study notes via temporary B2 presigned URLs.
- */
-router.get("/study-notes/:id/file", async (req, res) => {
+async function loadAuthorizedStudyNote(req: Request, res: Response) {
   const user = requireUser(req, res);
-  if (!user) return;
+  if (!user) return undefined;
 
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid study note ID." });
+    return undefined;
+  }
   const [note] = await db
     .select()
     .from(libraryStudyNotes)
     .where(eq(libraryStudyNotes.id, id))
     .limit(1);
   if (!note || !note.fileUrl) {
-    return res.status(404).json({ error: "Study note file not found." });
+    res.status(404).json({ error: "Study note file not found." });
+    return undefined;
   }
 
   if (note.status !== "approved" && user.role !== "admin" && note.authorUserId !== user.id) {
-    return res.status(403).json({ error: "You are not authorized to access this study note." });
+    res.status(403).json({ error: "You are not authorized to access this study note." });
+    return undefined;
   }
+
+  return note;
+}
+
+/**
+ * GET /study-notes/:id/file
+ * Authorized-only endpoint for viewing or downloading study notes via temporary B2 presigned URLs.
+ */
+router.get("/study-notes/:id/file", async (req, res) => {
+  const note = await loadAuthorizedStudyNote(req, res);
+  if (!note?.fileUrl) return;
 
   const isDownload = req.query.download === "1" || req.query.download === "true";
   try {
@@ -1301,6 +1314,29 @@ router.get("/study-notes/:id/file", async (req, res) => {
   } catch (err) {
     req.log.error({ err }, "Failed to access study note file");
     return res.status(500).json({ error: "Failed to access study note file." });
+  }
+});
+
+/**
+ * GET /study-notes/:id/download-url
+ * Returns a JSON payload containing a temporary presigned URL for reading or downloading an authorized study note.
+ */
+router.get("/study-notes/:id/download-url", async (req, res) => {
+  const note = await loadAuthorizedStudyNote(req, res);
+  if (!note?.fileUrl) return;
+
+  const isDownload = req.query.download !== "0" && req.query.download !== "false";
+  try {
+    return await serveStoredObject({
+      req,
+      res,
+      fileRef: note.fileUrl,
+      download: isDownload,
+      asJson: true,
+    });
+  } catch (err) {
+    req.log.error({ err }, "Failed to generate study note access URL");
+    return res.status(500).json({ error: "Failed to generate temporary download URL." });
   }
 });
 
