@@ -17,7 +17,7 @@ import {
   useGetBook, useGetCurrentUser, useGetDashboardSummary, useListBooks, useListBorrowingRequests,
   useListBorrowings, useListCategories, useListStudyNotes, useLogin, useLogout, useRegister, useUpdateBook,
   useApproveBorrowingRequest, useRejectBorrowingRequest, useApproveStudyNote, useRejectStudyNote, useDeleteStudyNote,
-  useRequestPasswordReset, useResetPassword, setAuthTokenGetter,
+  useExchangeGoogleCode, useRequestPasswordReset, useVerifyResetOtp, useResetPassword, setAuthTokenGetter,
 } from '@workspace/api-client-react';
 import type { Book, BorrowingRequest, DashboardSummary, StudyNote, User } from '@workspace/api-client-react';
 import { Link, Route, Switch, useLocation, useParams } from 'wouter';
@@ -1172,6 +1172,133 @@ function AuthShell({ children, eyebrow, title, detail }: { children: ReactNode; 
 
 
 
+function getApiErrorMessage(error: unknown, fallback: string): string {
+  if (!error || typeof error !== 'object') return fallback;
+  const errObj = error as {
+    data?: { error?: unknown; message?: unknown };
+    response?: { data?: { error?: unknown } };
+    message?: unknown;
+  };
+  if (typeof errObj.data?.error === 'string' && errObj.data.error.trim()) {
+    return errObj.data.error.trim();
+  }
+  if (typeof errObj.data?.message === 'string' && errObj.data.message.trim()) {
+    return errObj.data.message.trim();
+  }
+  if (typeof errObj.response?.data?.error === 'string' && errObj.response.data.error.trim()) {
+    return errObj.response.data.error.trim();
+  }
+  if (typeof errObj.message === 'string' && errObj.message.trim()) {
+    return errObj.message.replace(/^HTTP\s+\d+[^:]*:\s*/i, '').trim();
+  }
+  return fallback;
+}
+
+function isPersonalGmailEmail(rawEmail: string): boolean {
+  const email = rawEmail.trim().toLowerCase();
+  const parts = email.split('@');
+  if (parts.length !== 2) return false;
+  const [local, domain] = parts;
+  if (domain !== 'gmail.com' || !local || local.length > 64 || local.includes('..')) return false;
+  return /^[a-z0-9](?:[a-z0-9.+_-]{0,62}[a-z0-9])?$/.test(local);
+}
+
+function validateStrongPassword(password: string, email?: string): string | null {
+  if (password.length < 8) {
+    return 'Password must be at least 8 characters long.';
+  }
+  if (password.length > 128) {
+    return 'Password must be 128 characters or fewer.';
+  }
+  if (!/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/[0-9]/.test(password)) {
+    return 'Password must include at least one uppercase letter, one lowercase letter, and one number.';
+  }
+  if (email) {
+    const local = email.trim().toLowerCase().split('@')[0] || '';
+    if (local.length >= 4 && password.toLowerCase() === local) {
+      return 'Password cannot be identical to your Gmail username.';
+    }
+  }
+  return null;
+}
+
+function useAuthProviders() {
+  return useQuery<{ googleEnabled: boolean }>({
+    queryKey: ['auth-providers'],
+    staleTime: 5 * 60_000,
+    queryFn: async () => {
+      const res = await fetch('/api/auth/providers');
+      if (!res.ok) return { googleEnabled: false };
+      return res.json();
+    },
+  });
+}
+
+function startGoogleOAuth(mode: 'login' | 'register') {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const url = `/api/auth/google/start?mode=${encodeURIComponent(mode)}&origin=${encodeURIComponent(origin)}`;
+  window.location.assign(url);
+}
+
+function GoogleIcon() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 24 24" className="h-4 w-4 shrink-0">
+      <path
+        fill="#4285F4"
+        d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.44a5.5 5.5 0 0 1-2.39 3.61v3h3.86c2.26-2.08 3.58-5.14 3.58-8.85Z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 24c3.24 0 5.95-1.07 7.93-2.91l-3.86-3c-1.07.72-2.44 1.15-4.07 1.15-3.13 0-5.78-2.11-6.73-4.96H1.28v3.09A12 12 0 0 0 12 24Z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.27 14.28A7.2 7.2 0 0 1 4.89 12c0-.79.14-1.56.38-2.28V6.63H1.28A12 12 0 0 0 0 12c0 1.94.46 3.77 1.28 5.37l3.99-3.09Z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 4.76c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.63l3.99 3.09c.95-2.85 3.6-4.96 6.73-4.96Z"
+      />
+    </svg>
+  );
+}
+
+function GoogleContinueButton({
+  mode,
+  label = 'Continue with Google',
+}: {
+  mode: 'login' | 'register';
+  label?: string;
+}) {
+  const providers = useAuthProviders();
+  const [starting, setStarting] = useState(false);
+  const disabled = starting || (!providers.isLoading && providers.data?.googleEnabled === false);
+
+  return (
+    <div className="space-y-1.5">
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => {
+          setStarting(true);
+          startGoogleOAuth(mode);
+        }}
+        data-testid={`button-google-${mode}`}
+        className="inline-flex h-12 w-full items-center justify-center gap-2.5 rounded-xl border border-border bg-card px-4 text-sm font-bold text-foreground shadow-xs transition hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-55 touch-target"
+      >
+        {starting ? <LoaderCircle size={17} className="animate-spin" /> : <GoogleIcon />}
+        <span>{starting ? 'Redirecting to Google…' : label}</span>
+      </button>
+      {!providers.isLoading && providers.data?.googleEnabled === false && (
+        <p className="text-center text-[11px] text-muted-foreground">
+          Google Sign-In becomes active once server <code className="font-mono">GOOGLE_CLIENT_ID</code> &amp;{' '}
+          <code className="font-mono">GOOGLE_CLIENT_SECRET</code> are configured.
+        </p>
+      )}
+    </div>
+  );
+}
+
 function Login() {
   const [, setLocation] = useLocation();
   const isRedirecting = useRedirectAuthenticated();
@@ -1179,6 +1306,10 @@ function Login() {
   const qc = useQueryClient();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [oauthError] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    return new URLSearchParams(window.location.search).get('oauth_error') || '';
+  });
 
   if (isRedirecting) {
     return null;
@@ -1195,51 +1326,130 @@ function Login() {
           qc.clear();
           persistAuthSession(data.user, token);
           qc.setQueryData(getGetCurrentUserQueryKey(), data.user);
-          setLocation(data.user.role === 'admin' ? '/admin/dashboard' : '/member/dashboard');
+          const fallback = data.user.role === 'admin' ? '/admin/dashboard' : '/member/dashboard';
+          setLocation(getStoredLastRoute(data.user.role) || fallback, { replace: true });
         },
       }
     );
   };
 
-  const loginErrorMsg = (login.error as any)?.response?.data?.error || (login.error as any)?.message || 'The email or password did not match our records.';
+  const loginErrorMsg = login.isError
+    ? getApiErrorMessage(login.error, 'The email or password did not match our records.')
+    : oauthError;
 
   return (
-    <AuthShell eyebrow="Welcome back" title="Sign in to the library." detail="Your next meaningful read is waiting. Sign in to continue.">
-      <form className="grid gap-4 sm:gap-5" onSubmit={handleSubmit}>
-        <Field
-          label="Email address"
-          autoComplete="email"
-          value={email}
-          onChange={e => setEmail(e.target.value)}
-          type="email"
-          placeholder="adam@gmail.com"
-          required
-          data-testid="input-email"
-        />
-        <PasswordField
-          label="Password"
-          autoComplete="current-password"
-          value={password}
-          onChange={e => setPassword(e.target.value)}
-          placeholder="Enter your password"
-          required
-          data-testid="input-password"
-        />
-        <div className="flex justify-end">
-          <Link href="/forgot-password" data-testid="link-forgot-password" className="text-sm font-semibold text-primary hover:underline">Forgot password?</Link>
+    <AuthShell eyebrow="Welcome back" title="Sign in to the library." detail="Your next meaningful read is waiting. Sign in with your verified Gmail or password.">
+      <div className="grid gap-4 sm:gap-5">
+        <GoogleContinueButton mode="login" />
+
+        <div className="relative flex items-center py-0.5">
+          <span className="flex-1 border-t border-border" />
+          <span className="px-3 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">or with email &amp; password</span>
+          <span className="flex-1 border-t border-border" />
         </div>
-        {login.isError && (
-          <div className="rounded-lg bg-destructive/10 p-3 text-sm text-destructive flex items-center gap-2" data-testid="status-login-error">
-            <AlertCircle size={16} className="shrink-0" />
-            <span>{loginErrorMsg}</span>
+
+        <form className="grid gap-4 sm:gap-5" onSubmit={handleSubmit}>
+          <Field
+            label="Gmail address"
+            autoComplete="email"
+            value={email}
+            onChange={e => setEmail(e.target.value)}
+            type="email"
+            placeholder="adam@gmail.com"
+            required
+            data-testid="input-email"
+          />
+          <PasswordField
+            label="Password"
+            autoComplete="current-password"
+            value={password}
+            onChange={e => setPassword(e.target.value)}
+            placeholder="Enter your password"
+            required
+            data-testid="input-password"
+          />
+          <div className="flex justify-end">
+            <Link href="/forgot-password" data-testid="link-forgot-password" className="text-sm font-semibold text-primary hover:underline">Forgot password?</Link>
           </div>
-        )}
-        <Button type="submit" disabled={login.isPending} className="h-12 w-full touch-target text-base shadow-md shadow-primary/20" data-testid="button-login">
-          {login.isPending ? <LoaderCircle size={18} className="animate-spin" /> : null}
-          {login.isPending ? 'Signing in…' : 'Sign in'}
-        </Button>
-        <p className="pt-2 text-center text-sm text-muted-foreground">New to the fellowship? <Link href="/register" data-testid="link-register" className="font-bold text-primary hover:underline">Create a member account</Link></p>
-      </form>
+          {(login.isError || Boolean(oauthError)) && (
+            <div className="rounded-lg bg-destructive/10 p-3 text-sm text-destructive flex items-center gap-2" data-testid="status-login-error">
+              <AlertCircle size={16} className="shrink-0" />
+              <span>{loginErrorMsg}</span>
+            </div>
+          )}
+          <Button type="submit" disabled={login.isPending} className="h-12 w-full touch-target text-base shadow-md shadow-primary/20" data-testid="button-login">
+            {login.isPending ? <LoaderCircle size={18} className="animate-spin" /> : null}
+            {login.isPending ? 'Signing in…' : 'Sign in'}
+          </Button>
+          <p className="pt-2 text-center text-sm text-muted-foreground">New to the fellowship? <Link href="/register" data-testid="link-register" className="font-bold text-primary hover:underline">Create a member account</Link></p>
+        </form>
+      </div>
+    </AuthShell>
+  );
+}
+
+function GoogleAuthCallback() {
+  const [, setLocation] = useLocation();
+  const qc = useQueryClient();
+  const exchange = useExchangeGoogleCode();
+  const exchangedRef = useRef<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const err = params.get('oauth_error') || params.get('error');
+    if (err) {
+      setErrorMsg(err);
+      return;
+    }
+    const code = params.get('code')?.trim() || '';
+    if (!code) {
+      setErrorMsg('Missing Google login verification code. Please sign in again.');
+      return;
+    }
+    if (exchangedRef.current === code) return;
+    exchangedRef.current = code;
+
+    exchange.mutate(
+      { data: { code } },
+      {
+        onSuccess: (data) => {
+          const token = (data as { token?: string }).token;
+          qc.clear();
+          persistAuthSession(data.user, token);
+          qc.setQueryData(getGetCurrentUserQueryKey(), data.user);
+          const fallback = data.user.role === 'admin' ? '/admin/dashboard' : '/member/dashboard';
+          setLocation(getStoredLastRoute(data.user.role) || fallback, { replace: true });
+        },
+        onError: (errObj) => {
+          setErrorMsg(getApiErrorMessage(errObj, 'Google sign-in expired or could not be completed. Please try again.'));
+        },
+      },
+    );
+  }, []);
+
+  return (
+    <AuthShell
+      eyebrow="Google authentication"
+      title={errorMsg ? 'Sign-in could not be completed.' : 'Signing you in…'}
+      detail={errorMsg ? 'Verify your Google account and try signing in again.' : 'Completing secure verification with LOGOS Library.'}
+    >
+      {errorMsg ? (
+        <div className="space-y-4">
+          <div className="rounded-lg bg-destructive/10 p-3.5 text-sm text-destructive flex items-center gap-2" data-testid="status-oauth-callback-error">
+            <AlertCircle size={16} className="shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+          <Link href="/login" className="inline-flex h-11 w-full items-center justify-center rounded-xl bg-primary px-4 text-sm font-bold text-primary-foreground">
+            Back to sign in
+          </Link>
+        </div>
+      ) : (
+        <div className="flex items-center justify-center gap-3 rounded-xl border border-border bg-card p-6 text-sm text-muted-foreground" data-testid="status-oauth-exchanging">
+          <LoaderCircle size={18} className="animate-spin text-primary" />
+          <span>Finishing Google sign-in…</span>
+        </div>
+      )}
     </AuthShell>
   );
 }
@@ -1249,8 +1459,46 @@ function Register() {
   const isRedirecting = useRedirectAuthenticated();
   const register = useRegister();
   const queryClient = useQueryClient();
-  const [form, setForm] = useState({ name: '', email: '', password: '', phone: '', department: '', schoolYear: 'Year 1' });
-  const update = (key: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setForm(current => ({ ...current, [key]: e.target.value }));
+  const [paramsState] = useState(() => {
+    if (typeof window === 'undefined') return { googleTicket: '', oauthError: '' };
+    const p = new URLSearchParams(window.location.search);
+    return {
+      googleTicket: p.get('googleTicket')?.trim() || '',
+      oauthError: p.get('oauth_error')?.trim() || '',
+    };
+  });
+  const googleTicket = paramsState.googleTicket;
+
+  const ticketQuery = useQuery<{ email: string; name: string; emailVerified: boolean }>({
+    queryKey: ['google-register-ticket', googleTicket],
+    enabled: Boolean(googleTicket),
+    retry: false,
+    queryFn: async () => {
+      const res = await fetch(`/api/auth/google/register-ticket/${encodeURIComponent(googleTicket)}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Google verification expired. Please continue with Google again.');
+      }
+      return data;
+    },
+  });
+
+  const [form, setForm] = useState({
+    name: '',
+    password: '',
+    confirmPassword: '',
+    phone: '',
+    department: '',
+    schoolYear: 'Year 1',
+  });
+  const update = (key: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
+    setForm(current => ({ ...current, [key]: e.target.value }));
+
+  useEffect(() => {
+    if (ticketQuery.data?.name) {
+      setForm(current => (current.name ? current : { ...current, name: ticketQuery.data.name }));
+    }
+  }, [ticketQuery.data]);
 
   const [validationError, setValidationError] = useState('');
 
@@ -1261,49 +1509,61 @@ function Register() {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setValidationError('');
-    const cleanData = {
-      name: form.name.trim(),
-      email: form.email.trim().toLowerCase(),
-      password: form.password,
-      phone: form.phone.trim(),
-      department: form.department.trim(),
-      schoolYear: form.schoolYear.trim(),
-    };
 
-    // Google email validation: must be a valid @gmail.com address
-    const gmailLocal = cleanData.email.split('@')[0];
-    if (
-      !/^[a-z0-9._+-]+@gmail\.com$/.test(cleanData.email) ||
-      !gmailLocal ||
-      gmailLocal.startsWith('.') ||
-      gmailLocal.endsWith('.') ||
-      gmailLocal.includes('..')
-    ) {
-      setValidationError('Please use a valid Google account email (@gmail.com, e.g. adam@gmail.com).');
+    if (!googleTicket || !ticketQuery.data?.email) {
+      setValidationError('Please verify your personal @gmail.com account with Google first.');
       return;
     }
 
-    // Phone number validation: starts with 09 and exactly 10 digits
-    if (!/^09\d{8}$/.test(cleanData.phone)) {
+    const cleanName = form.name.trim();
+    const cleanPhone = form.phone.trim();
+    const cleanDepartment = form.department.trim();
+    const cleanSchoolYear = form.schoolYear.trim();
+
+    if (cleanName.length < 2) {
+      setValidationError('Enter your full name (at least 2 characters).');
+      return;
+    }
+
+    if (!/^09\d{8}$/.test(cleanPhone)) {
       setValidationError('Phone number must start with 09 and be exactly 10 digits (e.g. 0987654321).');
       return;
     }
 
-    // School year validation: range 1-8
-    const yearNumbers = cleanData.schoolYear.match(/\d+/g);
+    const yearNumbers = cleanSchoolYear.match(/\d+/g);
     const yearNum = yearNumbers && yearNumbers.length === 1 ? Number(yearNumbers[0]) : NaN;
     if (isNaN(yearNum) || yearNum < 1 || yearNum > 8) {
       setValidationError('School year must be between Year 1 and Year 8.');
       return;
     }
 
-    if (cleanData.department.length > 30) {
-      setValidationError('Department must be at most 30 characters.');
+    if (cleanDepartment.length < 2 || cleanDepartment.length > 30) {
+      setValidationError('Department must be between 2 and 30 characters.');
+      return;
+    }
+
+    const strengthError = validateStrongPassword(form.password, ticketQuery.data.email);
+    if (strengthError) {
+      setValidationError(strengthError);
+      return;
+    }
+
+    if (form.password !== form.confirmPassword) {
+      setValidationError('Passwords do not match.');
       return;
     }
 
     register.mutate(
-      { data: cleanData },
+      {
+        data: {
+          googleTicket,
+          name: cleanName,
+          password: form.password,
+          phone: cleanPhone,
+          department: cleanDepartment,
+          schoolYear: cleanSchoolYear,
+        },
+      },
       {
         onSuccess: (data: any) => {
           const token = data?.token as string | undefined;
@@ -1312,102 +1572,189 @@ function Register() {
             persistAuthSession(data.user, token);
           }
           queryClient.setQueryData(getGetCurrentUserQueryKey(), data?.user);
-          setLocation(data?.user?.role === 'admin' ? '/admin/dashboard' : '/member/dashboard');
+          setLocation(data?.user?.role === 'admin' ? '/admin/dashboard' : '/member/dashboard', { replace: true });
         },
-      }
+      },
     );
   };
 
-  const regErrorMsg = validationError || (register.error as any)?.response?.data?.error || (register.error as any)?.message || "We couldn't create that account. Check your details and try again.";
+  const regErrorMsg =
+    validationError ||
+    (register.isError
+      ? getApiErrorMessage(register.error, "We couldn't create that account. Check your details and try again.")
+      : '') ||
+    paramsState.oauthError;
 
   return (
-    <AuthShell eyebrow="Join the fellowship" title="Create your member account." detail="A few details, then a whole collection of places to begin.">
-      <form className="grid gap-4" onSubmit={handleSubmit}>
-        <div className="grid gap-4 grid-cols-1 sm:grid-cols-2">
-          <Field label="Full name" name="name" autoComplete="name" value={form.name} onChange={update('name')} required data-testid="input-register-name" />
-          <Field
-            label="Google email address"
-            name="email"
-            type="email"
-            autoComplete="email"
-            autoCapitalize="none"
-            spellCheck={false}
-            value={form.email}
-            onChange={update('email')}
-            placeholder="adam@gmail.com"
-            pattern="[a-zA-Z0-9._+-]+@[gG][mM][aA][iI][lL]\.[cC][oO][mM]"
-            title="Please enter a valid Google email address ending in @gmail.com (e.g. adam@gmail.com)"
-            required
-            data-testid="input-register-email"
-          />
-        </div>
-        <div className="grid gap-4 grid-cols-1 sm:grid-cols-2">
-          <Field
-            label="Phone number (starts with 09)"
-            name="phone"
-            type="tel"
-            autoComplete="tel"
-            inputMode="numeric"
-            pattern="09[0-9]{8}"
-            maxLength={10}
-            value={form.phone}
-            onChange={e => {
-              const val = e.target.value.replace(/\D/g, '').slice(0, 10);
-              setForm(current => ({ ...current, phone: val }));
-            }}
-            placeholder="0987654321"
-            title="10-digit phone number starting with 09 (e.g. 0987654321)"
-            required
-            data-testid="input-register-phone"
-          />
-          <label className="grid gap-2 text-sm font-semibold text-foreground">
-            School year (Year 1 - 8)
-            <select
-              name="schoolYear"
-              value={form.schoolYear}
-              onChange={update('schoolYear')}
-              required
-              data-testid="select-register-year"
-              className="h-11 w-full rounded-lg border border-input bg-card px-3 text-sm outline-none ring-primary/20 focus-visible:ring-4 focus-visible:ring-primary/20"
-            >
-              <option value="Year 1">Year 1</option>
-              <option value="Year 2">Year 2</option>
-              <option value="Year 3">Year 3</option>
-              <option value="Year 4">Year 4</option>
-              <option value="Year 5">Year 5</option>
-              <option value="Year 6">Year 6</option>
-              <option value="Year 7">Year 7</option>
-              <option value="Year 8">Year 8</option>
-            </select>
-          </label>
-        </div>
-        <Field
-          label="Department (max 30 characters)"
-          name="department"
-          autoComplete="organization-title"
-          maxLength={30}
-          value={form.department}
-          onChange={e => {
-            const val = e.target.value.slice(0, 30);
-            setForm(current => ({ ...current, department: val }));
-          }}
-          placeholder="e.g. Computer Science"
-          required
-          data-testid="input-register-department"
-        />
-        <PasswordField label="Password" name="password" autoComplete="new-password" value={form.password} onChange={update('password')} minLength={8} required data-testid="input-register-password" />
-        {(register.isError || validationError) && (
-          <div className="rounded-lg bg-destructive/10 p-3 text-sm text-destructive flex items-center gap-2">
-            <AlertCircle size={16} className="shrink-0" />
-            <span>{regErrorMsg}</span>
+    <AuthShell
+      eyebrow="Join the fellowship"
+      title={googleTicket ? 'Complete your member profile.' : 'Verify your Gmail first.'}
+      detail={
+        googleTicket
+          ? 'Your Gmail address is verified. Add your fellowship details and choose a strong password.'
+          : 'Only verified personal @gmail.com accounts can register. Start with Google verification below.'
+      }
+    >
+      {!googleTicket ? (
+        <div className="space-y-4">
+          <div className="rounded-xl border border-border bg-secondary/40 p-4 text-xs leading-6 text-muted-foreground space-y-1.5">
+            <div className="font-bold text-foreground flex items-center gap-2">
+              <ShieldCheck size={16} className="text-primary" /> Personal @gmail.com required
+            </div>
+            <p>
+              To protect fellowship accounts from fake or institutional addresses, every new member verifies a real personal Gmail account via Google before registering.
+            </p>
           </div>
-        )}
-        <Button type="submit" disabled={register.isPending} className="mt-2 h-12 w-full touch-target text-base" data-testid="button-register">
-          {register.isPending ? <LoaderCircle size={18} className="animate-spin" /> : null}
-          {register.isPending ? 'Creating account…' : 'Create account & enter library'}
-        </Button>
-        <p className="pt-2 text-center text-sm text-muted-foreground">Already a member? <Link href="/login" data-testid="link-existing-login" className="font-bold text-primary hover:underline">Sign in</Link></p>
-      </form>
+          {paramsState.oauthError && (
+            <div className="rounded-lg bg-destructive/10 p-3 text-sm text-destructive flex items-center gap-2" data-testid="status-register-oauth-error">
+              <AlertCircle size={16} className="shrink-0" />
+              <span>{paramsState.oauthError}</span>
+            </div>
+          )}
+          <GoogleContinueButton mode="register" label="Verify personal Gmail with Google" />
+          <p className="pt-2 text-center text-sm text-muted-foreground">
+            Already a member?{' '}
+            <Link href="/login" data-testid="link-existing-login" className="font-bold text-primary hover:underline">
+              Sign in
+            </Link>
+          </p>
+        </div>
+      ) : ticketQuery.isLoading ? (
+        <div className="flex items-center justify-center gap-3 rounded-xl border border-border bg-card p-6 text-sm text-muted-foreground">
+          <LoaderCircle size={18} className="animate-spin text-primary" />
+          <span>Loading your verified Gmail details…</span>
+        </div>
+      ) : ticketQuery.isError || !ticketQuery.data ? (
+        <div className="space-y-4">
+          <div className="rounded-lg bg-destructive/10 p-3.5 text-sm text-destructive flex items-center gap-2" data-testid="status-ticket-error">
+            <AlertCircle size={16} className="shrink-0" />
+            <span>{ticketQuery.error instanceof Error ? ticketQuery.error.message : 'Verification link expired. Please verify with Google again.'}</span>
+          </div>
+          <GoogleContinueButton mode="register" label="Verify with Google again" />
+          <p className="pt-2 text-center text-sm text-muted-foreground">
+            Already a member?{' '}
+            <Link href="/login" data-testid="link-existing-login" className="font-bold text-primary hover:underline">
+              Sign in
+            </Link>
+          </p>
+        </div>
+      ) : (
+        <form className="grid gap-4" onSubmit={handleSubmit}>
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs">
+            <div className="min-w-0">
+              <div className="font-bold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                <Check size={14} /> Verified Gmail
+              </div>
+              <div className="truncate font-mono text-foreground mt-0.5" data-testid="text-verified-gmail">
+                {ticketQuery.data.email}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => startGoogleOAuth('register')}
+              className="shrink-0 text-xs font-semibold text-primary hover:underline"
+            >
+              Switch account
+            </button>
+          </div>
+
+          <div className="grid gap-4 grid-cols-1 sm:grid-cols-2">
+            <Field label="Full name" name="name" autoComplete="name" value={form.name} onChange={update('name')} required data-testid="input-register-name" />
+            <Field
+              label="Phone number (starts with 09)"
+              name="phone"
+              type="tel"
+              autoComplete="tel"
+              inputMode="numeric"
+              pattern="09[0-9]{8}"
+              maxLength={10}
+              value={form.phone}
+              onChange={e => {
+                const val = e.target.value.replace(/\D/g, '').slice(0, 10);
+                setForm(current => ({ ...current, phone: val }));
+              }}
+              placeholder="0987654321"
+              title="10-digit phone number starting with 09 (e.g. 0987654321)"
+              required
+              data-testid="input-register-phone"
+            />
+          </div>
+          <div className="grid gap-4 grid-cols-1 sm:grid-cols-2">
+            <label className="grid gap-2 text-sm font-semibold text-foreground">
+              School year (Year 1 - 8)
+              <select
+                name="schoolYear"
+                value={form.schoolYear}
+                onChange={update('schoolYear')}
+                required
+                data-testid="select-register-year"
+                className="h-11 w-full rounded-lg border border-input bg-card px-3 text-sm outline-none ring-primary/20 focus-visible:ring-4 focus-visible:ring-primary/20"
+              >
+                <option value="Year 1">Year 1</option>
+                <option value="Year 2">Year 2</option>
+                <option value="Year 3">Year 3</option>
+                <option value="Year 4">Year 4</option>
+                <option value="Year 5">Year 5</option>
+                <option value="Year 6">Year 6</option>
+                <option value="Year 7">Year 7</option>
+                <option value="Year 8">Year 8</option>
+              </select>
+            </label>
+            <Field
+              label="Department (max 30 characters)"
+              name="department"
+              autoComplete="organization-title"
+              maxLength={30}
+              value={form.department}
+              onChange={e => {
+                const val = e.target.value.slice(0, 30);
+                setForm(current => ({ ...current, department: val }));
+              }}
+              placeholder="e.g. Computer Science"
+              required
+              data-testid="input-register-department"
+            />
+          </div>
+          <div className="grid gap-4 grid-cols-1 sm:grid-cols-2">
+            <PasswordField
+              label="Password"
+              name="password"
+              autoComplete="new-password"
+              placeholder="8+ chars (Aa1)"
+              value={form.password}
+              onChange={update('password')}
+              minLength={8}
+              required
+              data-testid="input-register-password"
+            />
+            <PasswordField
+              label="Confirm password"
+              name="confirmPassword"
+              autoComplete="new-password"
+              placeholder="Repeat password"
+              value={form.confirmPassword}
+              onChange={update('confirmPassword')}
+              minLength={8}
+              required
+              data-testid="input-register-confirm-password"
+            />
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            Use 8+ characters including uppercase, lowercase, and a number.
+          </p>
+          {(register.isError || Boolean(validationError)) && (
+            <div className="rounded-lg bg-destructive/10 p-3 text-sm text-destructive flex items-center gap-2">
+              <AlertCircle size={16} className="shrink-0" />
+              <span>{regErrorMsg}</span>
+            </div>
+          )}
+          <Button type="submit" disabled={register.isPending} className="mt-1 h-12 w-full touch-target text-base" data-testid="button-register">
+            {register.isPending ? <LoaderCircle size={18} className="animate-spin" /> : null}
+            {register.isPending ? 'Creating account…' : 'Create account & enter library'}
+          </Button>
+          <p className="pt-2 text-center text-sm text-muted-foreground">Already a member? <Link href="/login" data-testid="link-existing-login" className="font-bold text-primary hover:underline">Sign in</Link></p>
+        </form>
+      )}
     </AuthShell>
   );
 }
@@ -1415,49 +1762,115 @@ function Register() {
 function ForgotPassword() {
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
+  const [resetToken, setResetToken] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [devCode, setDevCode] = useState('');
-  const [emailDelivered, setEmailDelivered] = useState(true);
-  const [stage, setStage] = useState<'email' | 'code' | 'done'>('email');
-  const requestReset = useRequestPasswordReset();
-  const resetPassword = useResetPassword();
+  const [validationError, setValidationError] = useState('');
+  const [statusMessage, setStatusMessage] = useState('');
+  const [expiresMinutes, setExpiresMinutes] = useState(5);
+  const [resendSecondsLeft, setResendSecondsLeft] = useState(0);
+  const [stage, setStage] = useState<'email' | 'code' | 'password' | 'done'>('email');
 
-  const handleRequest = (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanEmail = email.trim().toLowerCase();
+  const requestReset = useRequestPasswordReset();
+  const verifyOtp = useVerifyResetOtp();
+  const resetPassword = useResetPassword();
+  const qc = useQueryClient();
+
+  useEffect(() => {
+    if (resendSecondsLeft <= 0) return;
+    const timer = setInterval(() => {
+      setResendSecondsLeft(s => (s > 1 ? s - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resendSecondsLeft]);
+
+  const sendOtpCode = (cleanEmail: string) => {
+    setValidationError('');
+    if (!isPersonalGmailEmail(cleanEmail)) {
+      setValidationError('Please enter a valid personal @gmail.com address.');
+      return;
+    }
     requestReset.mutate(
       { data: { email: cleanEmail } },
       {
-        onSuccess: (res: any) => {
-          if (res?.devCode) {
-            setDevCode(res.devCode);
-          }
-          if (res?.emailDelivered !== undefined) {
-            setEmailDelivered(res.emailDelivered);
-          }
+        onSuccess: (res) => {
+          setExpiresMinutes(res.expiresInMinutes ?? 5);
+          setResendSecondsLeft(res.cooldownSeconds ?? 60);
+          setStatusMessage(res.message);
           setStage('code');
         },
-      }
+      },
+    );
+  };
+
+  const handleRequest = (e: React.FormEvent) => {
+    e.preventDefault();
+    sendOtpCode(email.trim().toLowerCase());
+  };
+
+  const handleVerifyOtp = (e: React.FormEvent) => {
+    e.preventDefault();
+    setValidationError('');
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanCode = code.trim();
+    if (!/^\d{6}$/.test(cleanCode)) {
+      setValidationError('Enter the 6-digit verification code from your Gmail inbox.');
+      return;
+    }
+    verifyOtp.mutate(
+      { data: { email: cleanEmail, code: cleanCode } },
+      {
+        onSuccess: (res) => {
+          setResetToken(res.resetToken);
+          setStatusMessage(res.message);
+          setStage('password');
+        },
+      },
     );
   };
 
   const handleReset = (e: React.FormEvent) => {
     e.preventDefault();
-    if (password !== confirmPassword) return;
+    setValidationError('');
     const cleanEmail = email.trim().toLowerCase();
+    const strengthError = validateStrongPassword(password, cleanEmail);
+    if (strengthError) {
+      setValidationError(strengthError);
+      return;
+    }
+    if (password !== confirmPassword) {
+      setValidationError('Passwords do not match. Please re-enter your new password.');
+      return;
+    }
     resetPassword.mutate(
-      { data: { email: cleanEmail, code: code.trim(), password } },
+      {
+        data: {
+          email: cleanEmail,
+          resetToken,
+          password,
+          confirmPassword,
+        },
+      },
       {
         onSuccess: () => {
+          clearStoredAuthSession();
+          qc.setQueryData(getGetCurrentUserQueryKey(), null);
           setStage('done');
         },
-      }
+      },
     );
   };
 
-  const requestError = (requestReset.error as any)?.response?.data?.error || (requestReset.error as any)?.message || 'We could not generate the recovery code. Please try again.';
-  const resetError = (resetPassword.error as any)?.response?.data?.error || (resetPassword.error as any)?.message || 'That code could not be verified. Please try again.';
+  const requestError = validationError || (requestReset.isError ? getApiErrorMessage(requestReset.error, 'We could not send the recovery code. Please try again.') : '');
+  const verifyError = validationError || (verifyOtp.isError ? getApiErrorMessage(verifyOtp.error, 'That verification code is invalid or expired.') : '');
+  const resetError = validationError || (resetPassword.isError ? getApiErrorMessage(resetPassword.error, 'Could not reset password. Please request a new code.') : '');
+
+  const onSubmit =
+    stage === 'email'
+      ? handleRequest
+      : stage === 'code'
+        ? handleVerifyOtp
+        : handleReset;
 
   return (
     <AuthShell
@@ -1465,150 +1878,187 @@ function ForgotPassword() {
       title="Find your way back in."
       detail={
         stage === 'email'
-          ? 'Enter your account email to receive your six-digit verification code.'
+          ? 'Enter your registered @gmail.com address to receive a 6-digit verification code.'
           : stage === 'code'
-          ? 'Enter the 6-digit code sent to your email and set your new password.'
-          : 'Your password has been updated successfully.'
+            ? `Enter the 6-digit code sent to ${email.trim().toLowerCase()}.`
+            : stage === 'password'
+              ? 'Code verified. Choose a strong new password for your account.'
+              : 'Your password has been updated and older sessions were signed out.'
       }
     >
-      <form className="grid gap-5" onSubmit={stage === 'email' ? handleRequest : handleReset}>
-        {stage === 'email' && (
-          <>
-            <Field
-              label="Account email address"
-              type="email"
-              value={email}
-              onChange={e => setEmail(e.target.value)}
-              placeholder="adam@gmail.com"
-              autoComplete="email"
-              required
-              data-testid="input-recovery-email"
-            />
-            {requestReset.isError && (
-              <div className="rounded-lg bg-destructive/10 p-3 text-sm leading-6 text-destructive flex items-center gap-2" data-testid="status-recovery-error">
-                <AlertCircle size={16} className="shrink-0" />
-                <span>{requestError}</span>
-              </div>
-            )}
-            <Button type="submit" disabled={requestReset.isPending} className="h-12 w-full touch-target text-base shadow-md shadow-primary/20" data-testid="button-send-recovery">
-              {requestReset.isPending ? <LoaderCircle size={18} className="animate-spin" /> : null}
-              {requestReset.isPending ? 'Sending recovery code…' : 'Send verification code to my email'}
-            </Button>
-          </>
-        )}
-        {stage === 'code' && (
-          <>
-            {emailDelivered ? (
-              <div className="rounded-xl border border-primary/20 bg-primary/5 p-4 text-sm leading-6 text-foreground space-y-1.5" data-testid="status-recovery-sent">
-                <div className="flex items-center gap-2 font-bold text-primary">
-                  <Mail size={18} /> Verification code sent to inbox
-                </div>
-                <p className="text-xs text-muted-foreground leading-relaxed">
-                  If an account is registered for <span className="font-semibold text-foreground">{email}</span>, a 6-digit recovery code has been sent to its inbox. Please check your inbox and spam folder.
-                </p>
-              </div>
-            ) : (
-              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm leading-6 text-foreground space-y-2">
-                <div className="flex items-center gap-2 font-bold text-amber-600 dark:text-amber-400">
-                  <AlertCircle size={18} /> Outgoing Email Not Connected Yet
-                </div>
-                <p className="text-xs text-muted-foreground leading-relaxed">
-                  Google/Gmail SMTP is not yet configured in <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">.env</code> with an App Password. {devCode ? 'For testing right now, your code is:' : ''}
-                </p>
-                {devCode && (
-                  <div className="flex items-center justify-between rounded-lg border border-border bg-card p-2.5">
-                    <span className="font-mono text-xl font-bold tracking-widest text-primary">{devCode}</span>
-                    <button
-                      type="button"
-                      onClick={() => setCode(devCode)}
-                      className="rounded-md bg-primary/10 px-2.5 py-1 text-xs font-semibold text-primary hover:bg-primary/20"
-                    >
-                      Auto-fill
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-            <Field
-              label="6-Digit Verification Code"
-              inputMode="numeric"
-              pattern="[0-9]{6}"
-              maxLength={6}
-              value={code}
-              onChange={e => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-              placeholder="123456"
-              required
-              autoFocus
-              data-testid="input-recovery-code"
-            />
-            <PasswordField
-              label="New password"
-              minLength={8}
-              value={password}
-              onChange={e => setPassword(e.target.value)}
-              placeholder="At least 8 characters"
-              autoComplete="new-password"
-              required
-              data-testid="input-new-password"
-            />
-            <PasswordField
-              label="Confirm new password"
-              minLength={8}
-              value={confirmPassword}
-              onChange={e => setConfirmPassword(e.target.value)}
-              placeholder="Re-enter your new password"
-              autoComplete="new-password"
-              required
-              data-testid="input-confirm-password"
-            />
-            {password && confirmPassword && password !== confirmPassword && (
-              <div className="rounded-lg bg-destructive/10 p-2.5 text-xs text-destructive flex items-center gap-2">
-                <AlertCircle size={14} className="shrink-0" />
-                <span>Passwords do not match. Please re-enter your password to match.</span>
-              </div>
-            )}
-            {resetPassword.isError && (
-              <div className="rounded-lg bg-destructive/10 p-3 text-sm leading-6 text-destructive flex items-center gap-2" data-testid="status-reset-error">
-                <AlertCircle size={16} className="shrink-0" />
-                <span>{resetError}</span>
-              </div>
-            )}
-            <Button
-              type="submit"
-              disabled={resetPassword.isPending || code.length !== 6 || password.length < 8 || password !== confirmPassword}
-              className="h-12 w-full touch-target text-base shadow-md shadow-primary/20"
-              data-testid="button-reset-password"
-            >
-              {resetPassword.isPending ? <LoaderCircle size={18} className="animate-spin" /> : null}
-              {resetPassword.isPending ? 'Updating password…' : 'Reset password & sign in'}
-            </Button>
-            <button
-              type="button"
-              onClick={() => {
-                setStage('email');
-                setCode('');
-              }}
-              className="text-xs text-muted-foreground hover:text-foreground text-center transition underline-offset-2 hover:underline"
-            >
-              Didn&apos;t get the code? Change email or try again
-            </button>
-          </>
-        )}
-        {stage === 'done' && (
+      {stage === 'done' ? (
+        <div className="grid gap-5">
           <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-5 text-sm text-foreground space-y-3" data-testid="status-reset-success">
             <div className="flex items-center gap-2 font-bold text-emerald-600 dark:text-emerald-400 text-base">
               <Check size={20} /> Password Reset Successfully
             </div>
             <p className="text-muted-foreground text-xs leading-relaxed">
-              Your account password has been updated. You can now sign in to your LOGOS Library account with your new password.
+              Your LOGOS Library password has been updated. Sign in with your new password to continue.
             </p>
             <Link href="/login" className="inline-flex w-full items-center justify-center rounded-lg bg-primary py-2.5 font-bold text-primary-foreground text-sm hover:opacity-90 transition">
               Sign in now
             </Link>
           </div>
-        )}
-        <p className="pt-2 text-center text-sm text-muted-foreground"><Link href="/login" data-testid="link-back-login" className="font-bold text-primary hover:underline">Return to sign in</Link></p>
-      </form>
+        </div>
+      ) : (
+        <form className="grid gap-5" onSubmit={onSubmit}>
+          {stage === 'email' && (
+            <>
+              <Field
+                label="Registered Gmail address"
+                type="email"
+                value={email}
+                onChange={e => {
+                  setEmail(e.target.value);
+                  setValidationError('');
+                }}
+                placeholder="adam@gmail.com"
+                autoComplete="email"
+                required
+                data-testid="input-recovery-email"
+              />
+              {requestError && (
+                <div className="rounded-lg bg-destructive/10 p-3 text-sm leading-6 text-destructive flex items-center gap-2" data-testid="status-recovery-error">
+                  <AlertCircle size={16} className="shrink-0" />
+                  <span>{requestError}</span>
+                </div>
+              )}
+              <Button type="submit" disabled={requestReset.isPending} className="h-12 w-full touch-target text-base shadow-md shadow-primary/20" data-testid="button-send-recovery">
+                {requestReset.isPending ? <LoaderCircle size={18} className="animate-spin" /> : null}
+                {requestReset.isPending ? 'Sending verification code…' : 'Send 6-digit verification code'}
+              </Button>
+            </>
+          )}
+
+          {stage === 'code' && (
+            <>
+              <div className="rounded-xl border border-primary/20 bg-primary/5 p-4 text-sm leading-6 text-foreground space-y-1.5" data-testid="status-recovery-sent">
+                <div className="flex items-center gap-2 font-bold text-primary">
+                  <Mail size={18} /> Check your Gmail inbox
+                </div>
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  {statusMessage || `If an account exists for ${email.trim().toLowerCase()}, a 6-digit code was sent.`}{' '}
+                  Expires in {expiresMinutes} minutes.
+                </p>
+              </div>
+              <Field
+                label="6-Digit Verification Code"
+                inputMode="numeric"
+                pattern="[0-9]{6}"
+                maxLength={6}
+                value={code}
+                onChange={e => {
+                  setCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                  setValidationError('');
+                }}
+                placeholder="123456"
+                required
+                autoFocus
+                data-testid="input-recovery-code"
+              />
+              {verifyError && (
+                <div className="rounded-lg bg-destructive/10 p-3 text-sm leading-6 text-destructive flex items-center gap-2" data-testid="status-verify-error">
+                  <AlertCircle size={16} className="shrink-0" />
+                  <span>{verifyError}</span>
+                </div>
+              )}
+              <Button
+                type="submit"
+                disabled={verifyOtp.isPending || code.length !== 6}
+                className="h-12 w-full touch-target text-base shadow-md shadow-primary/20"
+                data-testid="button-verify-otp"
+              >
+                {verifyOtp.isPending ? <LoaderCircle size={18} className="animate-spin" /> : null}
+                {verifyOtp.isPending ? 'Verifying code…' : 'Verify code'}
+              </Button>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <button
+                  type="button"
+                  disabled={resendSecondsLeft > 0 || requestReset.isPending}
+                  onClick={() => sendOtpCode(email.trim().toLowerCase())}
+                  data-testid="button-resend-otp"
+                  className="font-semibold text-primary hover:underline disabled:text-muted-foreground disabled:no-underline"
+                >
+                  {resendSecondsLeft > 0 ? `Resend code in ${resendSecondsLeft}s` : 'Resend code'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStage('email');
+                    setCode('');
+                    setValidationError('');
+                  }}
+                  className="text-muted-foreground hover:text-foreground hover:underline"
+                >
+                  Change email
+                </button>
+              </div>
+            </>
+          )}
+
+          {stage === 'password' && (
+            <>
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+                <Check size={15} className="shrink-0" />
+                <span>{statusMessage || 'Code verified. Set your new password below.'}</span>
+              </div>
+              <PasswordField
+                label="New password"
+                minLength={8}
+                value={password}
+                onChange={e => {
+                  setPassword(e.target.value);
+                  setValidationError('');
+                }}
+                placeholder="8+ chars (uppercase, lowercase, number)"
+                autoComplete="new-password"
+                required
+                data-testid="input-new-password"
+              />
+              <PasswordField
+                label="Confirm new password"
+                minLength={8}
+                value={confirmPassword}
+                onChange={e => {
+                  setConfirmPassword(e.target.value);
+                  setValidationError('');
+                }}
+                placeholder="Re-enter your new password"
+                autoComplete="new-password"
+                required
+                data-testid="input-confirm-password"
+              />
+              {password && confirmPassword && password !== confirmPassword && (
+                <div className="rounded-lg bg-destructive/10 p-2.5 text-xs text-destructive flex items-center gap-2">
+                  <AlertCircle size={14} className="shrink-0" />
+                  <span>Passwords do not match.</span>
+                </div>
+              )}
+              {resetError && (
+                <div className="rounded-lg bg-destructive/10 p-3 text-sm leading-6 text-destructive flex items-center gap-2" data-testid="status-reset-error">
+                  <AlertCircle size={16} className="shrink-0" />
+                  <span>{resetError}</span>
+                </div>
+              )}
+              <Button
+                type="submit"
+                disabled={resetPassword.isPending || password.length < 8 || password !== confirmPassword}
+                className="h-12 w-full touch-target text-base shadow-md shadow-primary/20"
+                data-testid="button-reset-password"
+              >
+                {resetPassword.isPending ? <LoaderCircle size={18} className="animate-spin" /> : null}
+                {resetPassword.isPending ? 'Updating password…' : 'Reset password'}
+              </Button>
+            </>
+          )}
+
+          <p className="pt-2 text-center text-sm text-muted-foreground">
+            <Link href="/login" data-testid="link-back-login" className="font-bold text-primary hover:underline">
+              Return to sign in
+            </Link>
+          </p>
+        </form>
+      )}
     </AuthShell>
   );
 }
@@ -1864,8 +2314,13 @@ function AccountSecuritySection({ user }: { user?: User }) {
     setError('');
     setSuccess('');
 
-    if (newPassword.length < 8) {
-      setError('New password must be at least 8 characters long.');
+    if (!currentPassword) {
+      setError('Please enter your current password.');
+      return;
+    }
+    const strengthError = validateStrongPassword(newPassword, user?.email);
+    if (strengthError) {
+      setError(strengthError);
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -1919,13 +2374,14 @@ function AccountSecuritySection({ user }: { user?: User }) {
         </div>
         <PasswordField
           label="Current password"
-          placeholder="Enter current password (if set)"
+          placeholder="Enter your current password"
+          required
           value={currentPassword}
           onChange={e => setCurrentPassword(e.target.value)}
         />
         <PasswordField
           label="New password"
-          placeholder="At least 8 characters"
+          placeholder="8+ chars (uppercase, lowercase, number)"
           minLength={8}
           required
           value={newPassword}
@@ -4414,7 +4870,7 @@ function NotFoundPage() {
 }
 
 function RoutedErrorBoundary({ children }: { children: ReactNode }) { const [location] = useLocation(); return <ErrorBoundary resetKey={location}>{children}</ErrorBoundary>; }
-function Router() { return <RoutedErrorBoundary><Switch><Route path="/" component={Home} /><Route path="/login" component={Login} /><Route path="/register" component={Register} /><Route path="/forgot-password" component={ForgotPassword} />
+function Router() { return <RoutedErrorBoundary><Switch><Route path="/" component={Home} /><Route path="/login" component={Login} /><Route path="/register" component={Register} /><Route path="/forgot-password" component={ForgotPassword} /><Route path="/auth/google/callback" component={GoogleAuthCallback} />
   <Route path="/__preview/member" component={() => import.meta.env.DEV ? <MemberDashboard preview /> : <NotFoundPage />} />
   <Route path="/__preview/admin" component={() => import.meta.env.DEV ? <AdminDashboard preview /> : <NotFoundPage />} />
   <Route path="/member/dashboard" component={() => <ProtectedArea role="member"><MemberDashboard /></ProtectedArea>} />

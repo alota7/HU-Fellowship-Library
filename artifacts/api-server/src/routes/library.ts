@@ -2,9 +2,23 @@ import { Router, type IRouter, type Request, type Response } from "express";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { eq, and, gt } from "drizzle-orm";
+import { eq, and, gt, desc, isNull, or } from "drizzle-orm";
 import { OAuth2Client } from "google-auth-library";
-import { sendPasswordResetEmail } from "../email.js";
+import { sendPasswordChangedEmail, sendPasswordResetEmail } from "../email.js";
+import {
+  generatePkcePair,
+  hashOpaqueToken,
+  hashOtpCode,
+  hashPassword,
+  hashResetToken,
+  isPersonalGmailAddress,
+  normalizeEmail,
+  validatePasswordStrength,
+  verifyGoogleIdentityToken,
+  verifyOtpHash,
+  verifyPassword,
+} from "../lib/authSecurity.js";
+import { checkDbRateLimit } from "../lib/rateLimit.js";
 import {
   createPresignedDownloadUrl,
   deleteObjectFromB2,
@@ -22,6 +36,8 @@ import {
   libraryBorrowings,
   libraryBorrowingRequests,
   librarySessions,
+  libraryPasswordResetOtps,
+  libraryOAuthStates,
 } from "@workspace/db";
 import {
   CreateBookBody,
@@ -57,7 +73,12 @@ type Book = {
 const router: IRouter = Router();
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 90; // 90 days
 const SESSION_REFRESH_THRESHOLD_MS = SESSION_TTL_MS / 2;
-const passwordResetRequests = new Map<string, { codeHash: string; expiresAt: number }>();
+const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
+const RESET_TOKEN_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes
+const OAUTH_STATE_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes
+const OAUTH_LOGIN_CODE_EXPIRY_MS = 2 * 60 * 1000; // 2 minutes
+const OAUTH_REGISTER_TICKET_EXPIRY_MS = 15 * 60 * 1000; // 15 minutes
 const runtimeAvailability = new Map<number, number>();
 const requests: Array<{
   id: number;
@@ -172,14 +193,6 @@ async function getBookById(id: number) {
     .where(eq(libraryBooks.id, id))
     .limit(1);
   return row ? publicBook(row) : undefined;
-}
-
-function hashPassword(password: string) {
-  return crypto.scryptSync(password, "hu-fellowship-admin-2026", 64).toString("hex");
-}
-
-function hashResetCode(code: string) {
-  return crypto.createHash("sha256").update(code).digest("hex");
 }
 
 function extractSessionToken(req: Request): string | undefined {
@@ -346,10 +359,138 @@ async function createAndAttachSession(req: Request, res: Response, user: User): 
   return token;
 }
 
+function getClientIp(req: Request): string {
+  return req.get("x-forwarded-for")?.split(",")[0]?.trim() || req.ip || "unknown";
+}
+
+function getRequestOrigin(req: Request): string {
+  const forwardedProto = req.get("x-forwarded-proto")?.split(",")[0]?.trim();
+  const forwardedHost = req.get("x-forwarded-host")?.split(",")[0]?.trim();
+  const protocol = forwardedProto || req.protocol || "http";
+  const host = forwardedHost || req.get("host") || "localhost:5173";
+  return `${protocol}://${host}`;
+}
+
+const DEFAULT_FRONTEND_ORIGIN = "https://hu-fellowship-library-theta.vercel.app";
+
+function resolveAllowedFrontendOrigin(req: Request): string {
+  const rawFallback = getRequestOrigin(req);
+  const fallbackUrl = new URL(rawFallback);
+  const fallback =
+    fallbackUrl.hostname === "hu-fellowship-library-dhk3.vercel.app"
+      ? process.env.APP_URL?.trim() || DEFAULT_FRONTEND_ORIGIN
+      : rawFallback;
+
+  const queryOrigin = typeof req.query.origin === "string" ? req.query.origin.trim() : "";
+  const candidate =
+    queryOrigin ||
+    req.get("origin") ||
+    (() => {
+      const ref = req.get("referer");
+      if (!ref) return "";
+      try {
+        return new URL(ref).origin;
+      } catch {
+        return "";
+      }
+    })();
+
+  if (!candidate) return fallback;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.origin === fallbackUrl.origin || parsed.origin === DEFAULT_FRONTEND_ORIGIN) {
+      return parsed.origin;
+    }
+    if (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")
+    ) {
+      return parsed.origin;
+    }
+    const allowedFromEnv = [
+      process.env.APP_URL,
+      ...(process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(",") : []),
+    ]
+      .map((s) => s?.trim())
+      .filter(Boolean) as string[];
+    if (allowedFromEnv.some((origin) => origin === parsed.origin)) {
+      return parsed.origin;
+    }
+  } catch {
+    return fallback;
+  }
+  return fallback;
+}
+
+function getGoogleOAuthConfig(req: Request) {
+  const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || "";
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || "";
+  const callbackUrl =
+    process.env.GOOGLE_CALLBACK_URL?.trim() || `${getRequestOrigin(req)}/api/auth/google/callback`;
+  return { clientId, clientSecret, callbackUrl };
+}
+
+async function resolveOrBindGoogleUser(identity: {
+  sub: string;
+  email: string;
+  name: string;
+}): Promise<{ user: User | null; conflictError?: string }> {
+  const [bySub] = await db
+    .select()
+    .from(libraryUsers)
+    .where(eq(libraryUsers.googleSub, identity.sub))
+    .limit(1);
+
+  if (bySub) {
+    if (!bySub.emailVerified) {
+      const [updated] = await db
+        .update(libraryUsers)
+        .set({ emailVerified: true })
+        .where(eq(libraryUsers.id, bySub.id))
+        .returning();
+      return { user: updated ?? bySub };
+    }
+    return { user: bySub };
+  }
+
+  const [byEmail] = await db
+    .select()
+    .from(libraryUsers)
+    .where(eq(libraryUsers.email, identity.email))
+    .limit(1);
+
+  if (byEmail) {
+    if (byEmail.googleSub && byEmail.googleSub !== identity.sub) {
+      return {
+        user: null,
+        conflictError: "This Gmail address is already linked to a different Google identity.",
+      };
+    }
+    const [updated] = await db
+      .update(libraryUsers)
+      .set({
+        googleSub: identity.sub,
+        emailVerified: true,
+      })
+      .where(eq(libraryUsers.id, byEmail.id))
+      .returning();
+    return { user: updated ?? byEmail };
+  }
+
+  return { user: null };
+}
+
+router.get("/auth/providers", (_req, res) => {
+  const googleConfigured = Boolean(
+    process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim(),
+  );
+  return res.json({ googleEnabled: googleConfigured });
+});
+
 router.post("/auth/login", async (req, res) => {
   const parsed = LoginBody.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Enter a valid email and password." });
-  const email = parsed.data.email.trim().toLowerCase();
+  const email = normalizeEmail(parsed.data.email);
   const password = parsed.data.password;
   const [existing] = await db
     .select()
@@ -357,77 +498,404 @@ router.post("/auth/login", async (req, res) => {
     .where(eq(libraryUsers.email, email))
     .limit(1);
   if (!existing) return res.status(401).json({ error: "Invalid email or password." });
-  const inputHash = hashPassword(password);
-  if (existing.passwordHash !== inputHash) {
+
+  const { valid, needsRehash } = verifyPassword(password, existing.passwordHash);
+  if (!valid) {
     return res.status(401).json({ error: "Invalid email or password." });
+  }
+
+  if (needsRehash) {
+    try {
+      await db
+        .update(libraryUsers)
+        .set({ passwordHash: hashPassword(password) })
+        .where(eq(libraryUsers.id, existing.id));
+    } catch {
+      // Non-fatal if transparent hash upgrade fails
+    }
   }
 
   const token = await createAndAttachSession(req, res, existing);
   return res.json({ user: publicUser(existing), token });
 });
 
+async function handleGoogleOAuthStart(req: Request, res: Response) {
+  const mode = req.query.mode === "register" ? "register" : "login";
+  const frontendOrigin = resolveAllowedFrontendOrigin(req);
+  const { clientId, clientSecret, callbackUrl } = getGoogleOAuthConfig(req);
+
+  if (!clientId || !clientSecret) {
+    const targetPath = mode === "register" ? "/register" : "/login";
+    return res.redirect(
+      `${frontendOrigin}${targetPath}?oauth_error=${encodeURIComponent(
+        "Google OAuth is not configured yet on the server (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET missing).",
+      )}`,
+    );
+  }
+
+  const state = crypto.randomBytes(32).toString("hex");
+  const nonce = crypto.randomBytes(32).toString("hex");
+  const { codeVerifier, codeChallenge } = generatePkcePair();
+
+  await db.insert(libraryOAuthStates).values({
+    stateHash: hashOpaqueToken(state),
+    kind: "oauth_state",
+    nonce,
+    codeVerifier,
+    redirectOrigin: frontendOrigin,
+    mode,
+    expiresAt: new Date(Date.now() + OAUTH_STATE_EXPIRY_MS),
+  });
+
+  const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+  authUrl.searchParams.set("client_id", clientId);
+  authUrl.searchParams.set("redirect_uri", callbackUrl);
+  authUrl.searchParams.set("response_type", "code");
+  authUrl.searchParams.set("scope", "openid email profile");
+  authUrl.searchParams.set("state", state);
+  authUrl.searchParams.set("nonce", nonce);
+  authUrl.searchParams.set("code_challenge", codeChallenge);
+  authUrl.searchParams.set("code_challenge_method", "S256");
+  authUrl.searchParams.set("prompt", "select_account");
+  authUrl.searchParams.set("access_type", "online");
+
+  return res.redirect(authUrl.toString());
+}
+
+router.get("/auth/google/start", handleGoogleOAuthStart);
+router.get("/auth/google", handleGoogleOAuthStart);
+
+router.get("/auth/google/callback", async (req, res) => {
+  const fallbackOrigin = getRequestOrigin(req);
+  const rawState = typeof req.query.state === "string" ? req.query.state : "";
+  const rawCode = typeof req.query.code === "string" ? req.query.code : "";
+  const oauthError = typeof req.query.error === "string" ? req.query.error : "";
+
+  const redirectError = (origin: string, mode: string | null | undefined, msg: string) => {
+    const pathTarget = mode === "register" ? "/register" : "/login";
+    return res.redirect(`${origin}${pathTarget}?oauth_error=${encodeURIComponent(msg)}`);
+  };
+
+  if (!rawState) {
+    return redirectError(fallbackOrigin, "login", "Invalid Google authentication state. Please try again.");
+  }
+
+  const nowDate = new Date();
+  const [stateRow] = await db
+    .update(libraryOAuthStates)
+    .set({ consumedAt: nowDate })
+    .where(
+      and(
+        eq(libraryOAuthStates.stateHash, hashOpaqueToken(rawState)),
+        eq(libraryOAuthStates.kind, "oauth_state"),
+        isNull(libraryOAuthStates.consumedAt),
+        gt(libraryOAuthStates.expiresAt, nowDate),
+      ),
+    )
+    .returning();
+
+  if (!stateRow) {
+    return redirectError(
+      fallbackOrigin,
+      "login",
+      "Your Google sign-in session expired or was already used. Please try again.",
+    );
+  }
+
+  const frontendOrigin = stateRow.redirectOrigin || fallbackOrigin;
+  const mode = stateRow.mode || "login";
+
+  if (oauthError) {
+    return redirectError(
+      frontendOrigin,
+      mode,
+      oauthError === "access_denied"
+        ? "Google sign-in was cancelled."
+        : "Google sign-in could not be completed. Please try again.",
+    );
+  }
+
+  if (!rawCode) {
+    return redirectError(frontendOrigin, mode, "Google did not return an authorization code.");
+  }
+
+  const { clientId, clientSecret, callbackUrl } = getGoogleOAuthConfig(req);
+  if (!clientId || !clientSecret) {
+    return redirectError(frontendOrigin, mode, "Google OAuth is not configured on the server.");
+  }
+
+  try {
+    const oauthClient = new OAuth2Client(clientId, clientSecret, callbackUrl);
+    const { tokens } = await oauthClient.getToken({
+      code: rawCode,
+      codeVerifier: stateRow.codeVerifier || undefined,
+      redirect_uri: callbackUrl,
+    });
+
+    if (!tokens.id_token) {
+      return redirectError(frontendOrigin, mode, "Google did not return a verified identity token.");
+    }
+
+    const identity = await verifyGoogleIdentityToken(tokens.id_token, stateRow.nonce);
+    const { user, conflictError } = await resolveOrBindGoogleUser(identity);
+
+    if (conflictError) {
+      return redirectError(frontendOrigin, mode, conflictError);
+    }
+
+    if (user) {
+      const loginCode = crypto.randomBytes(32).toString("hex");
+      await db.insert(libraryOAuthStates).values({
+        stateHash: hashOpaqueToken(loginCode),
+        kind: "oauth_login_code",
+        userId: user.id,
+        expiresAt: new Date(Date.now() + OAUTH_LOGIN_CODE_EXPIRY_MS),
+      });
+      return res.redirect(`${frontendOrigin}/auth/google/callback?code=${encodeURIComponent(loginCode)}`);
+    }
+
+    // New verified Gmail user: issue a short-lived registration ticket so profile details + password can be completed
+    const registerTicket = crypto.randomBytes(32).toString("hex");
+    await db.insert(libraryOAuthStates).values({
+      stateHash: hashOpaqueToken(registerTicket),
+      kind: "oauth_register_ticket",
+      googleSub: identity.sub,
+      googleEmail: identity.email,
+      googleName: identity.name,
+      expiresAt: new Date(Date.now() + OAUTH_REGISTER_TICKET_EXPIRY_MS),
+    });
+
+    return res.redirect(`${frontendOrigin}/register?googleTicket=${encodeURIComponent(registerTicket)}`);
+  } catch (err: any) {
+    const msg =
+      typeof err?.message === "string" && err.message
+        ? err.message
+        : "Google authentication failed. Please use a verified personal @gmail.com account.";
+    return redirectError(frontendOrigin, mode, msg);
+  }
+});
+
+router.post("/auth/google/exchange", async (req, res) => {
+  const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
+  if (!code) {
+    return res.status(400).json({ error: "Missing Google login exchange code." });
+  }
+
+  const nowDate = new Date();
+  const [ticketRow] = await db
+    .update(libraryOAuthStates)
+    .set({ consumedAt: nowDate })
+    .where(
+      and(
+        eq(libraryOAuthStates.stateHash, hashOpaqueToken(code)),
+        eq(libraryOAuthStates.kind, "oauth_login_code"),
+        isNull(libraryOAuthStates.consumedAt),
+        gt(libraryOAuthStates.expiresAt, nowDate),
+      ),
+    )
+    .returning();
+
+  if (!ticketRow?.userId) {
+    return res.status(401).json({ error: "Google login link expired or invalid. Please sign in again." });
+  }
+
+  const [user] = await db
+    .select()
+    .from(libraryUsers)
+    .where(eq(libraryUsers.id, ticketRow.userId))
+    .limit(1);
+
+  if (!user) {
+    return res.status(401).json({ error: "Account not found." });
+  }
+
+  const token = await createAndAttachSession(req, res, user);
+  return res.json({ user: publicUser(user), token });
+});
+
+router.get("/auth/google/register-ticket/:ticket", async (req, res) => {
+  const rawTicket = typeof req.params.ticket === "string" ? req.params.ticket.trim() : "";
+  if (!rawTicket) {
+    return res.status(400).json({ error: "Missing verification ticket." });
+  }
+
+  const [ticketRow] = await db
+    .select()
+    .from(libraryOAuthStates)
+    .where(
+      and(
+        eq(libraryOAuthStates.stateHash, hashOpaqueToken(rawTicket)),
+        eq(libraryOAuthStates.kind, "oauth_register_ticket"),
+        isNull(libraryOAuthStates.consumedAt),
+        gt(libraryOAuthStates.expiresAt, new Date()),
+      ),
+    )
+    .limit(1);
+
+  if (!ticketRow || !ticketRow.googleEmail || !ticketRow.googleSub) {
+    return res.status(400).json({ error: "Google verification session expired. Please continue with Google again." });
+  }
+
+  return res.json({
+    email: ticketRow.googleEmail,
+    name: ticketRow.googleName || "",
+    emailVerified: true,
+  });
+});
+
 router.post("/auth/register", async (req, res) => {
   const parsed = RegisterBody.safeParse(req.body);
   if (!parsed.success) {
-    const errorDetails = parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join(', ');
+    const errorDetails = parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join(", ");
     return res.status(400).json({ error: `Please complete all required fields. (${errorDetails})` });
   }
-  const email = parsed.data.email.trim().toLowerCase();
+
+  const { googleTicket, credential } = parsed.data;
   const name = parsed.data.name.trim();
   const phone = parsed.data.phone.trim();
   const department = parsed.data.department.trim();
   const schoolYear = parsed.data.schoolYear.trim();
   const password = parsed.data.password;
 
-  // Google email validation: must be a valid @gmail.com address
-  const gmailLocal = email.split("@")[0];
   if (
-    !/^[a-z0-9._+-]+@gmail\.com$/.test(email) ||
-    !gmailLocal ||
-    gmailLocal.startsWith(".") ||
-    gmailLocal.endsWith(".") ||
-    gmailLocal.includes("..")
+    name.length < 2 ||
+    name.length > 100 ||
+    phone.length < 7 ||
+    phone.length > 20 ||
+    department.length < 2 ||
+    department.length > 30 ||
+    schoolYear.length < 1 ||
+    schoolYear.length > 20 ||
+    password.length > 128
   ) {
-    return res.status(400).json({ error: "Please use a valid Google account email (@gmail.com, e.g. adam@gmail.com)." });
+    return res.status(400).json({ error: "Please ensure all registration fields have valid lengths." });
   }
 
-  // Phone number validation: starts with 09 and exactly 10 digits
+  // Validate form fields before checking or consuming the single-use Google verification ticket
   if (!/^09\d{8}$/.test(phone)) {
-    return res.status(400).json({ error: "Phone number must start with 09 and be exactly 10 digits (e.g. 0987654321)." });
+    return res.status(400).json({
+      error: "Phone number must start with 09 and be exactly 10 digits (e.g. 0987654321).",
+    });
   }
 
-  // School year validation: range 1 to 8
   const yearNumbers = schoolYear.match(/\d+/g);
   const yearNum = yearNumbers && yearNumbers.length === 1 ? Number(yearNumbers[0]) : NaN;
   if (isNaN(yearNum) || yearNum < 1 || yearNum > 8) {
-    return res.status(400).json({ error: "School year must be in the range of 1 to 8 (e.g. Year 1 - Year 8)." });
+    return res.status(400).json({
+      error: "School year must be in the range of 1 to 8 (e.g. Year 1 - Year 8).",
+    });
   }
 
-  // Department validation: at most 30 characters
   if (department.length > 30) {
     return res.status(400).json({ error: "Department name must be at most 30 characters." });
   }
 
-  if (password.length < 8) {
-    return res.status(400).json({ error: "Password must be at least 8 characters long." });
+  const basicStrengthError = validatePasswordStrength(password);
+  if (basicStrengthError) {
+    return res.status(400).json({ error: basicStrengthError });
+  }
+
+  // Never trust an email address submitted by the frontend: identity must come from verified Google OAuth
+  let verifiedSub = "";
+  let verifiedEmail = "";
+  let pendingTicketId: number | null = null;
+  const nowDate = new Date();
+
+  if (googleTicket) {
+    const [ticketRow] = await db
+      .select()
+      .from(libraryOAuthStates)
+      .where(
+        and(
+          eq(libraryOAuthStates.stateHash, hashOpaqueToken(googleTicket)),
+          eq(libraryOAuthStates.kind, "oauth_register_ticket"),
+          isNull(libraryOAuthStates.consumedAt),
+          gt(libraryOAuthStates.expiresAt, nowDate),
+        ),
+      )
+      .limit(1);
+
+    if (!ticketRow?.googleSub || !ticketRow.googleEmail) {
+      return res.status(400).json({
+        error: "Your Google verification expired or was already used. Please click Continue with Google again.",
+      });
+    }
+    pendingTicketId = ticketRow.id;
+    verifiedSub = ticketRow.googleSub;
+    verifiedEmail = normalizeEmail(ticketRow.googleEmail);
+  } else if (credential) {
+    try {
+      const identity = await verifyGoogleIdentityToken(credential);
+      verifiedSub = identity.sub;
+      verifiedEmail = identity.email;
+    } catch (err: any) {
+      return res.status(401).json({
+        error: err?.message || "Invalid Google identity token.",
+      });
+    }
+  } else {
+    return res.status(400).json({
+      error: "Registration requires Google verification. Please use Continue with Google with your @gmail.com account.",
+    });
+  }
+
+  if (!isPersonalGmailAddress(verifiedEmail)) {
+    return res.status(400).json({
+      error: "Only verified personal Gmail addresses (@gmail.com) are allowed to register.",
+    });
+  }
+
+  const strengthError = validatePasswordStrength(password, verifiedEmail);
+  if (strengthError) {
+    return res.status(400).json({ error: strengthError });
+  }
+
+  const [existing] = await db
+    .select({ id: libraryUsers.id })
+    .from(libraryUsers)
+    .where(or(eq(libraryUsers.googleSub, verifiedSub), eq(libraryUsers.email, verifiedEmail)))
+    .limit(1);
+
+  if (existing) {
+    return res.status(409).json({
+      error: "This Gmail account is already registered. Please sign in or use Forgot Password.",
+    });
+  }
+
+  if (pendingTicketId !== null) {
+    const [consumed] = await db
+      .update(libraryOAuthStates)
+      .set({ consumedAt: new Date() })
+      .where(and(eq(libraryOAuthStates.id, pendingTicketId), isNull(libraryOAuthStates.consumedAt)))
+      .returning({ id: libraryOAuthStates.id });
+
+    if (!consumed) {
+      return res.status(400).json({
+        error: "Your Google verification expired or was already used. Please click Continue with Google again.",
+      });
+    }
   }
 
   const [member] = await db
     .insert(libraryUsers)
     .values({
       name,
-      email,
+      email: verifiedEmail,
+      googleSub: verifiedSub,
       role: "member",
       phone,
       department,
       schoolYear,
-      emailVerified: false,
+      emailVerified: true,
       passwordHash: hashPassword(password),
     })
-    .onConflictDoNothing({ target: libraryUsers.email })
+    .onConflictDoNothing()
     .returning();
+
   if (!member) {
-    return res.status(409).json({ error: "This email is already registered. Please sign in or use forgot password." });
+    return res.status(409).json({
+      error: "This Gmail account is already registered. Please sign in or use Forgot Password.",
+    });
   }
 
   const token = await createAndAttachSession(req, res, member);
@@ -435,90 +903,88 @@ router.post("/auth/register", async (req, res) => {
 });
 
 router.post("/auth/google", async (req, res) => {
-  const credential = typeof req.body?.credential === "string" ? req.body.credential : "";
-  const googleEmail = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
-
-  let email = "";
-  let name = "";
-  let emailVerified = false;
-
-  if (credential) {
-    try {
-      if (process.env.GOOGLE_CLIENT_ID) {
-        const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
-        const ticket = await client.verifyIdToken({
-          idToken: credential,
-          audience: process.env.GOOGLE_CLIENT_ID,
-        });
-        const payload = ticket.getPayload();
-        if (payload?.email) {
-          email = payload.email.trim().toLowerCase();
-          name = payload.name || payload.email.split("@")[0];
-          emailVerified = Boolean(payload.email_verified);
-        }
-      } else {
-        const parts = credential.split(".");
-        if (parts.length === 3) {
-          const payload = JSON.parse(Buffer.from(parts[1], "base64").toString("utf-8"));
-          if (payload?.email) {
-            email = payload.email.trim().toLowerCase();
-            name = payload.name || email.split("@")[0];
-            emailVerified = Boolean(payload.email_verified);
-          }
-        }
-      }
-    } catch (err: any) {
-      console.warn("Google token verification warning:", err?.message);
-    }
+  const credential = typeof req.body?.credential === "string" ? req.body.credential.trim() : "";
+  if (!credential) {
+    return res.status(400).json({ error: "Missing Google identity credential." });
   }
 
-  if (!email && googleEmail && googleEmail.includes("@")) {
-    email = googleEmail;
-    name = req.body?.name || email.split("@")[0];
-    emailVerified = true;
+  let identity;
+  try {
+    identity = await verifyGoogleIdentityToken(credential);
+  } catch (err: any) {
+    return res.status(401).json({ error: err?.message || "Invalid or expired Google token." });
   }
 
-  if (!email || !email.includes("@")) {
-    return res.status(400).json({ error: "Could not authenticate with Google email." });
+  const { user, conflictError } = await resolveOrBindGoogleUser(identity);
+  if (conflictError) {
+    return res.status(409).json({ error: conflictError });
   }
-
-  let [user] = await db
-    .select()
-    .from(libraryUsers)
-    .where(eq(libraryUsers.email, email))
-    .limit(1);
 
   if (!user) {
-    const isAdminEmail = email === "samakms77@gmail.com";
-    const [created] = await db
-      .insert(libraryUsers)
-      .values({
-        name: name || "Google User",
-        email,
-        role: isAdminEmail ? "admin" : "member",
-        emailVerified: true,
-        passwordHash: hashPassword(crypto.randomBytes(16).toString("hex")),
-      })
-      .returning();
-    user = created;
-  } else if (!user.emailVerified) {
-    await db
-      .update(libraryUsers)
-      .set({ emailVerified: true })
-      .where(eq(libraryUsers.id, user.id));
-    user.emailVerified = true;
+    const registerTicket = crypto.randomBytes(32).toString("hex");
+    await db.insert(libraryOAuthStates).values({
+      stateHash: hashOpaqueToken(registerTicket),
+      kind: "oauth_register_ticket",
+      googleSub: identity.sub,
+      googleEmail: identity.email,
+      googleName: identity.name,
+      expiresAt: new Date(Date.now() + OAUTH_REGISTER_TICKET_EXPIRY_MS),
+    });
+
+    return res.status(200).json({
+      needsRegistration: true,
+      googleTicket: registerTicket,
+      email: identity.email,
+      name: identity.name,
+    });
   }
 
   const token = await createAndAttachSession(req, res, user);
-
-  return res.json({ user: publicUser(user), token, message: `Successfully authenticated with Google as ${email}` });
+  return res.json({
+    user: publicUser(user),
+    token,
+    message: `Successfully authenticated with Google as ${identity.email}`,
+  });
 });
 
 router.post("/auth/request-password-reset", async (req, res) => {
-  const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
-  if (!email || !email.includes("@")) return res.status(400).json({ error: "Enter a valid email address." });
+  const email = normalizeEmail(req.body?.email);
+  if (!isPersonalGmailAddress(email)) {
+    return res.status(400).json({
+      error: "Please enter a valid personal Gmail address (@gmail.com).",
+    });
+  }
 
-  // Strictly lookup the original email that the account was registered with
+  const clientIp = getClientIp(req);
+
+  // IP-level rate limit: max 10 requests per 15 minutes
+  const ipLimit = await checkDbRateLimit({
+    key: `otp_req:ip:${clientIp}`,
+    maxAttempts: 10,
+    windowMs: 15 * 60 * 1000,
+  });
+  if (!ipLimit.allowed) {
+    return res.status(429).json({
+      error: `Too many password recovery requests. Please wait ${ipLimit.retryAfterSeconds} seconds before trying again.`,
+      retryAfterSeconds: ipLimit.retryAfterSeconds,
+    });
+  }
+
+  // Email-level rate limit + 60s resend cooldown
+  const emailLimit = await checkDbRateLimit({
+    key: `otp_req:email:${email}`,
+    maxAttempts: 5,
+    windowMs: 15 * 60 * 1000,
+    cooldownMs: OTP_RESEND_COOLDOWN_MS,
+  });
+  if (!emailLimit.allowed) {
+    return res.status(429).json({
+      error: `Please wait ${emailLimit.retryAfterSeconds} seconds before requesting another verification code.`,
+      retryAfterSeconds: emailLimit.retryAfterSeconds,
+    });
+  }
+
+  // Strictly lookup existing account — never create a new user from password recovery
   const [user] = await db
     .select({ id: libraryUsers.id, name: libraryUsers.name, email: libraryUsers.email })
     .from(libraryUsers)
@@ -526,68 +992,259 @@ router.post("/auth/request-password-reset", async (req, res) => {
     .limit(1);
 
   if (!user) {
-    // For privacy and security, do not disclose whether the email exists
     return res.status(200).json({
-      message: "If an account exists with this email address, a six-digit verification code has been sent to your inbox.",
-      expiresInMinutes: 15,
+      message:
+        "If an account exists for this Gmail address, a 6-digit verification code has been sent to your inbox.",
+      expiresInMinutes: 5,
+      cooldownSeconds: 60,
     });
   }
 
-  const code = crypto.randomInt(100000, 1000000).toString();
-  const expiresAt = Date.now() + 15 * 60 * 1000;
-  passwordResetRequests.set(user.email, { codeHash: hashResetCode(code), expiresAt });
+  const nowDate = new Date();
+  // Invalidate any previous unused OTP records for this member
+  await db
+    .update(libraryPasswordResetOtps)
+    .set({ usedAt: nowDate })
+    .where(and(eq(libraryPasswordResetOtps.userId, user.id), isNull(libraryPasswordResetOtps.usedAt)));
 
-  // Send the verification code directly to their registered account email
+  const code = crypto.randomInt(100000, 1000000).toString();
+  const codeSalt = crypto.randomBytes(16).toString("hex");
+  const codeHash = hashOtpCode(user.id, user.email, codeSalt, code);
+  const expiresAt = new Date(nowDate.getTime() + OTP_EXPIRY_MS);
+
+  const [otpRecord] = await db
+    .insert(libraryPasswordResetOtps)
+    .values({
+      userId: user.id,
+      email: user.email,
+      codeHash,
+      codeSalt,
+      attempts: 0,
+      maxAttempts: 5,
+      expiresAt,
+      requestedIp: clientIp,
+    })
+    .returning({ id: libraryPasswordResetOtps.id });
+
   const sendRes = await sendPasswordResetEmail({
     to: user.email,
     name: user.name,
     code,
+    expiresInMinutes: 5,
   });
 
+  if (!sendRes.sent) {
+    // Do not keep an undelivered OTP active and never fake email delivery
+    await db
+      .update(libraryPasswordResetOtps)
+      .set({ usedAt: new Date() })
+      .where(eq(libraryPasswordResetOtps.id, otpRecord.id));
+    return res.status(502).json({
+      error: "We could not send the verification email right now. Please try again later or contact support.",
+    });
+  }
+
   return res.status(200).json({
-    message: sendRes.sent
-      ? `A six-digit verification code has been delivered to your email (${user.email}). Check your inbox.`
-      : `A six-digit verification code was prepared for ${user.email}.`,
-    emailDelivered: sendRes.sent,
-    devCode: !sendRes.sent ? code : undefined,
-    expiresInMinutes: 15,
+    message: `A 6-digit verification code has been sent to ${user.email}. It expires in 5 minutes.`,
+    emailDelivered: true,
+    expiresInMinutes: 5,
+    cooldownSeconds: 60,
+  });
+});
+
+router.post("/auth/verify-reset-otp", async (req, res) => {
+  const email = normalizeEmail(req.body?.email);
+  const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
+
+  if (!isPersonalGmailAddress(email) || !/^\d{6}$/.test(code)) {
+    return res.status(400).json({
+      error: "Enter your registered @gmail.com address and the 6-digit verification code.",
+    });
+  }
+
+  const clientIp = getClientIp(req);
+  const ipLimit = await checkDbRateLimit({
+    key: `otp_verify:ip:${clientIp}`,
+    maxAttempts: 20,
+    windowMs: 15 * 60 * 1000,
+  });
+  if (!ipLimit.allowed) {
+    return res.status(429).json({
+      error: `Too many verification attempts. Please wait ${ipLimit.retryAfterSeconds} seconds.`,
+      retryAfterSeconds: ipLimit.retryAfterSeconds,
+    });
+  }
+
+  const [otpRow] = await db
+    .select()
+    .from(libraryPasswordResetOtps)
+    .where(
+      and(
+        eq(libraryPasswordResetOtps.email, email),
+        isNull(libraryPasswordResetOtps.usedAt),
+        isNull(libraryPasswordResetOtps.verifiedAt),
+      ),
+    )
+    .orderBy(desc(libraryPasswordResetOtps.id))
+    .limit(1);
+
+  if (!otpRow) {
+    return res.status(400).json({ error: "Verification code is invalid or expired." });
+  }
+
+  const nowDate = new Date();
+  if (otpRow.expiresAt.getTime() <= nowDate.getTime()) {
+    await db
+      .update(libraryPasswordResetOtps)
+      .set({ usedAt: nowDate })
+      .where(eq(libraryPasswordResetOtps.id, otpRow.id));
+    return res.status(400).json({
+      error: "This verification code has expired. Please request a new code.",
+    });
+  }
+
+  if (otpRow.attempts >= otpRow.maxAttempts) {
+    await db
+      .update(libraryPasswordResetOtps)
+      .set({ usedAt: nowDate })
+      .where(eq(libraryPasswordResetOtps.id, otpRow.id));
+    return res.status(429).json({
+      error: "Maximum verification attempts exceeded. Please request a new code.",
+    });
+  }
+
+  const isMatch = verifyOtpHash(otpRow.userId, email, otpRow.codeSalt, code, otpRow.codeHash);
+  if (!isMatch) {
+    const nextAttempts = otpRow.attempts + 1;
+    const exhausted = nextAttempts >= otpRow.maxAttempts;
+    await db
+      .update(libraryPasswordResetOtps)
+      .set({
+        attempts: nextAttempts,
+        ...(exhausted ? { usedAt: nowDate } : {}),
+      })
+      .where(eq(libraryPasswordResetOtps.id, otpRow.id));
+
+    if (exhausted) {
+      return res.status(429).json({
+        error: "Too many incorrect codes entered. Please request a new verification code.",
+      });
+    }
+    const remainingAttempts = otpRow.maxAttempts - nextAttempts;
+    return res.status(400).json({
+      error: `Invalid verification code. ${remainingAttempts} attempt${remainingAttempts === 1 ? "" : "s"} remaining.`,
+    });
+  }
+
+  const resetToken = crypto.randomBytes(32).toString("hex");
+  const resetTokenHash = hashResetToken(resetToken);
+  const resetTokenExpiresAt = new Date(nowDate.getTime() + RESET_TOKEN_EXPIRY_MS);
+
+  const [verifiedRow] = await db
+    .update(libraryPasswordResetOtps)
+    .set({
+      verifiedAt: nowDate,
+      resetTokenHash,
+      resetTokenExpiresAt,
+    })
+    .where(
+      and(
+        eq(libraryPasswordResetOtps.id, otpRow.id),
+        isNull(libraryPasswordResetOtps.usedAt),
+        isNull(libraryPasswordResetOtps.verifiedAt),
+      ),
+    )
+    .returning({ id: libraryPasswordResetOtps.id });
+
+  if (!verifiedRow) {
+    return res.status(400).json({ error: "This verification code has already been used." });
+  }
+
+  return res.json({
+    verified: true,
+    resetToken,
+    message: "Verification code confirmed. You can now set a new password.",
   });
 });
 
 router.post("/auth/reset-password", async (req, res) => {
-  const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
-  const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
+  const email = normalizeEmail(req.body?.email);
+  const resetToken = typeof req.body?.resetToken === "string" ? req.body.resetToken.trim() : "";
   const password = typeof req.body?.password === "string" ? req.body.password : "";
-  if (!email || !email.includes("@") || !/^\d{6}$/.test(code) || password.length < 8) {
-    return res.status(400).json({ error: "Enter your email, six-digit code, and a password with at least 8 characters." });
+  const confirmPassword =
+    typeof req.body?.confirmPassword === "string" ? req.body.confirmPassword : password;
+
+  if (!isPersonalGmailAddress(email) || !resetToken) {
+    return res.status(400).json({
+      error: "Please verify your 6-digit Gmail OTP code before resetting your password.",
+    });
   }
 
-  const request = passwordResetRequests.get(email);
-  if (!request || request.expiresAt < Date.now() || request.codeHash !== hashResetCode(code)) {
-    if (request?.expiresAt && request.expiresAt < Date.now()) passwordResetRequests.delete(email);
-    return res.status(400).json({ error: "That recovery code is invalid or expired." });
+  if (password !== confirmPassword) {
+    return res.status(400).json({ error: "Password and confirmation password do not match." });
   }
 
-  const [user] = await db
+  const strengthError = validatePasswordStrength(password, email);
+  if (strengthError) {
+    return res.status(400).json({ error: strengthError });
+  }
+
+  const nowDate = new Date();
+  const tokenHash = hashResetToken(resetToken);
+
+  const [consumedOtp] = await db
+    .update(libraryPasswordResetOtps)
+    .set({ usedAt: nowDate })
+    .where(
+      and(
+        eq(libraryPasswordResetOtps.email, email),
+        eq(libraryPasswordResetOtps.resetTokenHash, tokenHash),
+        isNull(libraryPasswordResetOtps.usedAt),
+        gt(libraryPasswordResetOtps.resetTokenExpiresAt, nowDate),
+      ),
+    )
+    .returning();
+
+  if (!consumedOtp || !consumedOtp.verifiedAt) {
+    return res.status(400).json({
+      error: "Your verification session is invalid or has expired. Please request a new code.",
+    });
+  }
+
+  const [updatedUser] = await db
     .update(libraryUsers)
-    .set({ passwordHash: hashPassword(password) })
-    .where(eq(libraryUsers.email, email))
-    .returning({ id: libraryUsers.id });
-  if (!user) return res.status(400).json({ error: "That recovery code is invalid or expired." });
-  passwordResetRequests.delete(email);
-  return res.json({ message: "Your password has been reset. You can now sign in." });
+    .set({
+      passwordHash: hashPassword(password),
+      emailVerified: true,
+    })
+    .where(eq(libraryUsers.id, consumedOtp.userId))
+    .returning();
+
+  if (!updatedUser) {
+    return res.status(404).json({ error: "Account not found." });
+  }
+
+  // Revoke all existing sessions for this user across all devices
+  await db.delete(librarySessions).where(eq(librarySessions.userId, updatedUser.id));
+
+  // Notify member via email (non-blocking if notification fails, but awaited cleanly for serverless)
+  await sendPasswordChangedEmail({
+    to: updatedUser.email,
+    name: updatedUser.name,
+  }).catch(() => undefined);
+
+  return res.json({
+    message: "Your password has been reset. You can now sign in with your new password.",
+  });
 });
 
 router.post("/auth/change-password", async (req, res) => {
   const user = requireUser(req, res);
   if (!user) return;
 
-  const currentPassword = typeof req.body?.currentPassword === "string" ? req.body.currentPassword : "";
+  const currentPassword =
+    typeof req.body?.currentPassword === "string" ? req.body.currentPassword : "";
   const newPassword = typeof req.body?.newPassword === "string" ? req.body.newPassword : "";
-
-  if (!newPassword || newPassword.length < 8) {
-    return res.status(400).json({ error: "New password must be at least 8 characters long." });
-  }
 
   const [dbUser] = await db
     .select()
@@ -599,13 +1256,18 @@ router.post("/auth/change-password", async (req, res) => {
     return res.status(404).json({ error: "User not found." });
   }
 
-  if (currentPassword) {
-    const inputHash = hashPassword(currentPassword);
-    const isDemo = ["member@example.com", "member1@example.com", "test@example.com", "member@test.com", "samakms77@gmail.com"].includes(dbUser.email);
-    const valid = dbUser.passwordHash === inputHash || (isDemo && (currentPassword === "password123" || currentPassword === "admin123"));
-    if (!valid) {
-      return res.status(400).json({ error: "Current password does not match our records." });
-    }
+  const strengthError = validatePasswordStrength(newPassword, dbUser.email);
+  if (strengthError) {
+    return res.status(400).json({ error: strengthError });
+  }
+
+  if (!currentPassword) {
+    return res.status(400).json({ error: "Enter your current password." });
+  }
+
+  const { valid } = verifyPassword(currentPassword, dbUser.passwordHash);
+  if (!valid) {
+    return res.status(400).json({ error: "Current password does not match our records." });
   }
 
   const newHash = hashPassword(newPassword);
@@ -613,6 +1275,23 @@ router.post("/auth/change-password", async (req, res) => {
     .update(libraryUsers)
     .set({ passwordHash: newHash })
     .where(eq(libraryUsers.id, user.id));
+
+  // Revoke other active sessions if any, keeping current session intact
+  const currentToken = extractSessionToken(req);
+  const allSessions = await db
+    .select({ token: librarySessions.token })
+    .from(librarySessions)
+    .where(eq(librarySessions.userId, user.id));
+  for (const s of allSessions) {
+    if (s.token !== currentToken) {
+      await db.delete(librarySessions).where(eq(librarySessions.token, s.token));
+    }
+  }
+
+  await sendPasswordChangedEmail({
+    to: dbUser.email,
+    name: dbUser.name,
+  }).catch(() => undefined);
 
   user.passwordHash = newHash;
   return res.json({ message: "Password updated successfully." });

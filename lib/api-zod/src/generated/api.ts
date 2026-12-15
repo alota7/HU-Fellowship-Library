@@ -52,13 +52,43 @@ export const LoginResponse = zod.object({
   "department": zod.string().optional(),
   "schoolYear": zod.string().optional(),
   "emailVerified": zod.boolean()
-})
+}),
+  "token": zod.string().optional()
 })
 
 
 /**
- * @summary Create a member account
+ * @summary Exchange a one-time Google OAuth login code for a session
  */
+
+
+
+export const ExchangeGoogleCodeBody = zod.object({
+  "code": zod.string().min(1)
+})
+
+export const ExchangeGoogleCodeResponse = zod.object({
+  "user": zod.object({
+  "id": zod.number().int(),
+  "name": zod.string(),
+  "email": zod.string().email(),
+  "role": zod.enum(['member', 'admin']),
+  "phone": zod.string().optional(),
+  "department": zod.string().optional(),
+  "schoolYear": zod.string().optional(),
+  "emailVerified": zod.boolean()
+}),
+  "token": zod.string().optional()
+})
+
+
+/**
+ * @summary Create a member account after Google verification
+ */
+export const registerBodyGoogleTicketMin = 10;
+
+export const registerBodyCredentialMin = 10;
+
 export const registerBodyNameMin = 2;
 
 export const registerBodyPasswordMin = 8;
@@ -71,8 +101,9 @@ export const registerBodyDepartmentMin = 2;
 
 
 export const RegisterBody = zod.object({
+  "googleTicket": zod.string().min(registerBodyGoogleTicketMin).optional(),
+  "credential": zod.string().min(registerBodyCredentialMin).optional(),
   "name": zod.string().min(registerBodyNameMin),
-  "email": zod.string().email(),
   "password": zod.string().min(registerBodyPasswordMin),
   "phone": zod.string().min(registerBodyPhoneMin),
   "department": zod.string().min(registerBodyDepartmentMin),
@@ -89,34 +120,60 @@ export const RegisterResponse = zod.object({
   "department": zod.string().optional(),
   "schoolYear": zod.string().optional(),
   "emailVerified": zod.boolean()
-})
+}),
+  "token": zod.string().optional()
 })
 
 
 /**
- * @summary Send a password reset code
+ * @summary Send a password reset OTP code
  */
 export const RequestPasswordResetBody = zod.object({
   "email": zod.string().email()
 })
 
 export const RequestPasswordResetResponse = zod.object({
+  "message": zod.string(),
+  "emailDelivered": zod.boolean().optional(),
+  "expiresInMinutes": zod.number().int().optional(),
+  "cooldownSeconds": zod.number().int().optional()
+})
+
+
+/**
+ * @summary Verify a 6-digit password reset OTP code
+ */
+export const verifyResetOtpBodyCodeRegExp = new RegExp('^[0-9]{6}$');
+
+
+export const VerifyResetOtpBody = zod.object({
+  "email": zod.string().email(),
+  "code": zod.string().regex(verifyResetOtpBodyCodeRegExp)
+})
+
+export const VerifyResetOtpResponse = zod.object({
+  "verified": zod.boolean(),
+  "resetToken": zod.string(),
   "message": zod.string()
 })
 
 
 /**
- * @summary Reset a password with a code
+ * @summary Reset a password with a verified reset token
  */
-export const resetPasswordBodyCodeRegExp = new RegExp('^[0-9]{6}$');
+export const resetPasswordBodyResetTokenMin = 10;
+
 export const resetPasswordBodyPasswordMin = 8;
+
+export const resetPasswordBodyConfirmPasswordMin = 8;
 
 
 
 export const ResetPasswordBody = zod.object({
   "email": zod.string().email(),
-  "code": zod.string().regex(resetPasswordBodyCodeRegExp),
-  "password": zod.string().min(resetPasswordBodyPasswordMin)
+  "resetToken": zod.string().min(resetPasswordBodyResetTokenMin),
+  "password": zod.string().min(resetPasswordBodyPasswordMin),
+  "confirmPassword": zod.string().min(resetPasswordBodyConfirmPasswordMin)
 })
 
 export const ResetPasswordResponse = zod.object({

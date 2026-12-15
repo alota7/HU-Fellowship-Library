@@ -62,11 +62,31 @@ paths:
                 $ref: "#/components/schemas/AuthResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
+  /auth/google/exchange:
+    post:
+      operationId: exchangeGoogleCode
+      tags: [auth]
+      summary: Exchange a one-time Google OAuth login code for a session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GoogleExchangeInput"
+      responses:
+        "200":
+          description: Signed-in user
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
   /auth/register:
     post:
       operationId: register
       tags: [auth]
-      summary: Create a member account
+      summary: Create a member account after Google verification
       requestBody:
         required: true
         content:
@@ -86,7 +106,7 @@ paths:
     post:
       operationId: requestPasswordReset
       tags: [auth]
-      summary: Send a password reset code
+      summary: Send a password reset OTP code
       requestBody:
         required: true
         content:
@@ -94,23 +114,43 @@ paths:
             schema:
               $ref: "#/components/schemas/PasswordResetRequestInput"
       responses:
-        "202":
+        "200":
           description: Password reset request accepted
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MessageResponse"
+                $ref: "#/components/schemas/PasswordResetRequestResponse"
         "502":
           description: Email delivery failed
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /auth/verify-reset-otp:
+    post:
+      operationId: verifyResetOtp
+      tags: [auth]
+      summary: Verify a 6-digit password reset OTP code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VerifyResetOtpInput"
+      responses:
+        "200":
+          description: OTP verified
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VerifyResetOtpResult"
+        "400":
+          $ref: "#/components/responses/Conflict"
   /auth/reset-password:
     post:
       operationId: resetPassword
       tags: [auth]
-      summary: Reset a password with a code
+      summary: Reset a password with a verified reset token
       requestBody:
         required: true
         content:
@@ -541,12 +581,19 @@ components:
       properties:
         user:
           $ref: "#/components/schemas/User"
+        token:
+          type: string
     MessageResponse:
       type: object
       required: [message]
       properties:
         message:
           type: string
+    GoogleExchangeInput:
+      type: object
+      required: [code]
+      properties:
+        code: { type: string, minLength: 1 }
     LoginInput:
       type: object
       required: [email, password]
@@ -555,10 +602,11 @@ components:
         password: { type: string, minLength: 1 }
     RegisterInput:
       type: object
-      required: [name, email, password, phone, department, schoolYear]
+      required: [name, password, phone, department, schoolYear]
       properties:
+        googleTicket: { type: string, minLength: 10 }
+        credential: { type: string, minLength: 10 }
         name: { type: string, minLength: 2 }
-        email: { type: string, format: email }
         password: { type: string, minLength: 8 }
         phone: { type: string, minLength: 7 }
         department: { type: string, minLength: 2 }
@@ -568,13 +616,35 @@ components:
       required: [email]
       properties:
         email: { type: string, format: email }
-    PasswordResetInput:
+    PasswordResetRequestResponse:
       type: object
-      required: [email, code, password]
+      required: [message]
+      properties:
+        message: { type: string }
+        emailDelivered: { type: boolean }
+        expiresInMinutes: { type: integer }
+        cooldownSeconds: { type: integer }
+    VerifyResetOtpInput:
+      type: object
+      required: [email, code]
       properties:
         email: { type: string, format: email }
         code: { type: string, pattern: '^[0-9]{6}$' }
+    VerifyResetOtpResult:
+      type: object
+      required: [verified, resetToken, message]
+      properties:
+        verified: { type: boolean }
+        resetToken: { type: string }
+        message: { type: string }
+    PasswordResetInput:
+      type: object
+      required: [email, resetToken, password, confirmPassword]
+      properties:
+        email: { type: string, format: email }
+        resetToken: { type: string, minLength: 10 }
         password: { type: string, minLength: 8 }
+        confirmPassword: { type: string, minLength: 8 }
     UploadUrlRequest:
       type: object
       required: [name, size, contentType, purpose]

@@ -8,8 +8,10 @@
 
 export interface PasswordResetInput {
   email: string;
-  /** @pattern ^[0-9]{6}$ */
-  code: string;
+  /** @minLength 10 */
+  resetToken: string;
   /** @minLength 8 */
   password: string;
+  /** @minLength 8 */
+  confirmPassword: string;
 }

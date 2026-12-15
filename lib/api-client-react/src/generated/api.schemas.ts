@@ -34,10 +34,16 @@ export interface User {
 
 export interface AuthResponse {
   user: User;
+  token?: string;
 }
 
 export interface MessageResponse {
   message: string;
+}
+
+export interface GoogleExchangeInput {
+  /** @minLength 1 */
+  code: string;
 }
 
 export interface LoginInput {
@@ -47,9 +53,12 @@ export interface LoginInput {
 }
 
 export interface RegisterInput {
+  /** @minLength 10 */
+  googleTicket?: string;
+  /** @minLength 10 */
+  credential?: string;
   /** @minLength 2 */
   name: string;
-  email: string;
   /** @minLength 8 */
   password: string;
   /** @minLength 7 */
@@ -64,12 +73,33 @@ export interface PasswordResetRequestInput {
   email: string;
 }
 
-export interface PasswordResetInput {
+export interface PasswordResetRequestResponse {
+  message: string;
+  emailDelivered?: boolean;
+  expiresInMinutes?: number;
+  cooldownSeconds?: number;
+}
+
+export interface VerifyResetOtpInput {
   email: string;
   /** @pattern ^[0-9]{6}$ */
   code: string;
+}
+
+export interface VerifyResetOtpResult {
+  verified: boolean;
+  resetToken: string;
+  message: string;
+}
+
+export interface PasswordResetInput {
+  email: string;
+  /** @minLength 10 */
+  resetToken: string;
   /** @minLength 8 */
   password: string;
+  /** @minLength 8 */
+  confirmPassword: string;
 }
 
 export type UploadUrlRequestPurpose = typeof UploadUrlRequestPurpose[keyof typeof UploadUrlRequestPurpose];

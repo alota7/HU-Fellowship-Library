@@ -7,9 +7,12 @@
  */
 
 export interface RegisterInput {
+  /** @minLength 10 */
+  googleTicket?: string;
+  /** @minLength 10 */
+  credential?: string;
   /** @minLength 2 */
   name: string;
-  email: string;
   /** @minLength 8 */
   password: string;
   /** @minLength 7 */

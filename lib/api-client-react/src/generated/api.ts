@@ -31,6 +31,7 @@ import type {
   ConflictResponse,
   DashboardSummary,
   Error,
+  GoogleExchangeInput,
   HealthStatus,
   ListBooksParams,
   ListStudyNotesParams,
@@ -39,6 +40,7 @@ import type {
   NotFoundResponse,
   PasswordResetInput,
   PasswordResetRequestInput,
+  PasswordResetRequestResponse,
   RegisterInput,
   RejectionInput,
   StudyNote,
@@ -46,7 +48,9 @@ import type {
   UnauthorizedResponse,
   UploadUrlRequest,
   UploadUrlResponse,
-  User
+  User,
+  VerifyResetOtpInput,
+  VerifyResetOtpResult
 } from './api.schemas';
 
 import { customFetch } from '../custom-fetch';
@@ -301,6 +305,77 @@ export const useLogin = <TError = ErrorType<UnauthorizedResponse>,
       return useMutation(getLoginMutationOptions(options));
     }
 
+export const getExchangeGoogleCodeUrl = () => {
+
+
+
+
+  return `/api/auth/google/exchange`
+}
+
+/**
+ * @summary Exchange a one-time Google OAuth login code for a session
+ */
+export const exchangeGoogleCode = async (googleExchangeInput: GoogleExchangeInput, options?: Parameters<typeof customFetch>[1]): Promise<AuthResponse> => {
+
+  return customFetch<AuthResponse>(getExchangeGoogleCodeUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(googleExchangeInput)
+  }
+);}
+
+
+
+
+
+export const getExchangeGoogleCodeMutationOptions = <TError = ErrorType<UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof exchangeGoogleCode>>, TError,{data: BodyType<GoogleExchangeInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof exchangeGoogleCode>>, TError,{data: BodyType<GoogleExchangeInput>}, TContext> => {
+
+const mutationKey = ['exchangeGoogleCode'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof exchangeGoogleCode>>, {data: BodyType<GoogleExchangeInput>}> = (props) => {
+          const {data} = props ?? {};
+
+          return  exchangeGoogleCode(data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type ExchangeGoogleCodeMutationResult = NonNullable<Awaited<ReturnType<typeof exchangeGoogleCode>>>
+    export type ExchangeGoogleCodeMutationBody = BodyType<GoogleExchangeInput>
+    export type ExchangeGoogleCodeMutationError = ErrorType<UnauthorizedResponse>
+
+    /**
+ * @summary Exchange a one-time Google OAuth login code for a session
+ */
+export const useExchangeGoogleCode = <TError = ErrorType<UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof exchangeGoogleCode>>, TError,{data: BodyType<GoogleExchangeInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof exchangeGoogleCode>>,
+        TError,
+        {data: BodyType<GoogleExchangeInput>},
+        TContext
+      > => {
+      return useMutation(getExchangeGoogleCodeMutationOptions(options));
+    }
+
 export const getRegisterUrl = () => {
 
 
@@ -310,7 +385,7 @@ export const getRegisterUrl = () => {
 }
 
 /**
- * @summary Create a member account
+ * @summary Create a member account after Google verification
  */
 export const register = async (registerInput: RegisterInput, options?: Parameters<typeof customFetch>[1]): Promise<AuthResponse> => {
 
@@ -359,7 +434,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type RegisterMutationError = ErrorType<ConflictResponse>
 
     /**
- * @summary Create a member account
+ * @summary Create a member account after Google verification
  */
 export const useRegister = <TError = ErrorType<ConflictResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof register>>, TError,{data: BodyType<RegisterInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
@@ -381,11 +456,11 @@ export const getRequestPasswordResetUrl = () => {
 }
 
 /**
- * @summary Send a password reset code
+ * @summary Send a password reset OTP code
  */
-export const requestPasswordReset = async (passwordResetRequestInput: PasswordResetRequestInput, options?: Parameters<typeof customFetch>[1]): Promise<MessageResponse> => {
+export const requestPasswordReset = async (passwordResetRequestInput: PasswordResetRequestInput, options?: Parameters<typeof customFetch>[1]): Promise<PasswordResetRequestResponse> => {
 
-  return customFetch<MessageResponse>(getRequestPasswordResetUrl(),
+  return customFetch<PasswordResetRequestResponse>(getRequestPasswordResetUrl(),
   {
     ...options,
     method: 'POST',
@@ -430,7 +505,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type RequestPasswordResetMutationError = ErrorType<Error>
 
     /**
- * @summary Send a password reset code
+ * @summary Send a password reset OTP code
  */
 export const useRequestPasswordReset = <TError = ErrorType<Error>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof requestPasswordReset>>, TError,{data: BodyType<PasswordResetRequestInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
@@ -443,6 +518,77 @@ export const useRequestPasswordReset = <TError = ErrorType<Error>,
       return useMutation(getRequestPasswordResetMutationOptions(options));
     }
 
+export const getVerifyResetOtpUrl = () => {
+
+
+
+
+  return `/api/auth/verify-reset-otp`
+}
+
+/**
+ * @summary Verify a 6-digit password reset OTP code
+ */
+export const verifyResetOtp = async (verifyResetOtpInput: VerifyResetOtpInput, options?: Parameters<typeof customFetch>[1]): Promise<VerifyResetOtpResult> => {
+
+  return customFetch<VerifyResetOtpResult>(getVerifyResetOtpUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(verifyResetOtpInput)
+  }
+);}
+
+
+
+
+
+export const getVerifyResetOtpMutationOptions = <TError = ErrorType<ConflictResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof verifyResetOtp>>, TError,{data: BodyType<VerifyResetOtpInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof verifyResetOtp>>, TError,{data: BodyType<VerifyResetOtpInput>}, TContext> => {
+
+const mutationKey = ['verifyResetOtp'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof verifyResetOtp>>, {data: BodyType<VerifyResetOtpInput>}> = (props) => {
+          const {data} = props ?? {};
+
+          return  verifyResetOtp(data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type VerifyResetOtpMutationResult = NonNullable<Awaited<ReturnType<typeof verifyResetOtp>>>
+    export type VerifyResetOtpMutationBody = BodyType<VerifyResetOtpInput>
+    export type VerifyResetOtpMutationError = ErrorType<ConflictResponse>
+
+    /**
+ * @summary Verify a 6-digit password reset OTP code
+ */
+export const useVerifyResetOtp = <TError = ErrorType<ConflictResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof verifyResetOtp>>, TError,{data: BodyType<VerifyResetOtpInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof verifyResetOtp>>,
+        TError,
+        {data: BodyType<VerifyResetOtpInput>},
+        TContext
+      > => {
+      return useMutation(getVerifyResetOtpMutationOptions(options));
+    }
+
 export const getResetPasswordUrl = () => {
 
 
@@ -452,7 +598,7 @@ export const getResetPasswordUrl = () => {
 }
 
 /**
- * @summary Reset a password with a code
+ * @summary Reset a password with a verified reset token
  */
 export const resetPassword = async (passwordResetInput: PasswordResetInput, options?: Parameters<typeof customFetch>[1]): Promise<MessageResponse> => {
 
@@ -501,7 +647,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ResetPasswordMutationError = ErrorType<ConflictResponse>
 
     /**
- * @summary Reset a password with a code
+ * @summary Reset a password with a verified reset token
  */
 export const useResetPassword = <TError = ErrorType<ConflictResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof resetPassword>>, TError,{data: BodyType<PasswordResetInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
