@@ -1340,14 +1340,6 @@ function Login() {
   return (
     <AuthShell eyebrow="Welcome back" title="Sign in to the library." detail="Your next meaningful read is waiting. Sign in with your verified Gmail or password.">
       <div className="grid gap-4 sm:gap-5">
-        <GoogleContinueButton mode="login" />
-
-        <div className="relative flex items-center py-0.5">
-          <span className="flex-1 border-t border-border" />
-          <span className="px-3 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">or with email &amp; password</span>
-          <span className="flex-1 border-t border-border" />
-        </div>
-
         <form className="grid gap-4 sm:gap-5" onSubmit={handleSubmit}>
           <Field
             label="Gmail address"
@@ -1381,8 +1373,17 @@ function Login() {
             {login.isPending ? <LoaderCircle size={18} className="animate-spin" /> : null}
             {login.isPending ? 'Signing in…' : 'Sign in'}
           </Button>
-          <p className="pt-2 text-center text-sm text-muted-foreground">New to the fellowship? <Link href="/register" data-testid="link-register" className="font-bold text-primary hover:underline">Create a member account</Link></p>
         </form>
+
+        <div className="relative flex items-center py-0.5">
+          <span className="flex-1 border-t border-border" />
+          <span className="px-3 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">or</span>
+          <span className="flex-1 border-t border-border" />
+        </div>
+
+        <GoogleContinueButton mode="login" />
+
+        <p className="pt-2 text-center text-sm text-muted-foreground">New to the fellowship? <Link href="/register" data-testid="link-register" className="font-bold text-primary hover:underline">Create a member account</Link></p>
       </div>
     </AuthShell>
   );
