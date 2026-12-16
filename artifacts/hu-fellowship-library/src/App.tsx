@@ -3703,6 +3703,75 @@ function AdminDashboard({ preview = false }: { preview?: boolean }) {
   return <AuthenticatedLayout admin preview={preview}><PageHeading eyebrow="Steward desk" title={`${t('welcome', lang)}, steward.`} detail="Keep the collection useful, current, and ready for the next question." action={action} /><div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{!preview && summary.isLoading ? [1,2,3,4].map(i => <Skeleton key={i} className="h-36" />) : <><Metric label="Total books" value={data?.books ?? 0} icon={BookOpen} /><Metric label="Approved notes" value={data?.studyNotes ?? 0} icon={FileText} accent="accent" /><Metric label="Active borrowings" value={data?.activeBorrowings ?? 0} icon={Bookmark} /><Metric label="Pending requests" value={data?.pendingRequests ?? requestItems.filter(r => r.status === 'pending').length} icon={Clock3} /></>}</div><div className="mt-8 grid gap-6 lg:grid-cols-2"><section className="rounded-2xl border border-border bg-card p-6"><div className="flex items-center justify-between"><h2 className="font-serif text-lg sm:text-xl font-bold">Needs your attention</h2>{preview ? <span className="text-sm font-semibold text-muted-foreground">Sample queue</span> : <Link href="/admin/requests" data-testid="link-dashboard-requests" className="text-sm font-bold text-primary">Review all</Link>}</div>{requestItems.filter(r => r.status === 'pending').slice(0, 3).map(r => <div key={r.id} data-testid={preview ? `row-preview-request-${Math.abs(r.id)}` : undefined} className="mt-4 flex items-center gap-3 rounded-lg bg-secondary/50 p-3"><span className="rounded-lg bg-primary/10 p-2 text-primary"><Clock3 size={16} /></span><div className="min-w-0 flex-1"><div className="truncate text-sm font-bold">{r.book.title}</div><div className="text-xs text-muted-foreground">{r.member.name} · {new Date(r.requestedAt).toLocaleDateString()}</div></div><Status tone="warn">Pending</Status></div>)}{!preview && !requests.isLoading && !requestItems.some(r => r.status === 'pending') && <div className="mt-5"><EmptyState icon={Check} title="All clear for now" detail="New requests will appear here." /></div>}</section><section className="rounded-2xl bg-primary p-7 text-primary-foreground"><ShieldCheck size={25} /><h2 className="mt-8 font-serif text-xl sm:text-2xl font-bold">A healthy shelf is a living one.</h2><p className="mt-4 max-w-md leading-7 text-primary-foreground/75">Review requests, welcome new members, and keep study notes moving from submission to shared wisdom.</p><div className="mt-8 flex flex-wrap gap-3">{preview ? <><Button disabled variant="outline" className="border-primary-foreground/30 bg-transparent text-primary-foreground" data-testid="button-preview-moderate">Moderate notes</Button><Button disabled variant="outline" className="border-primary-foreground/30 bg-transparent text-primary-foreground" data-testid="button-preview-members">View members</Button></> : <><Link href="/admin/notes" data-testid="link-dashboard-notes" className="rounded-lg bg-primary-foreground px-4 py-2.5 text-sm font-bold text-primary">Moderate notes</Link><Link href="/admin/members" data-testid="link-dashboard-members" className="rounded-lg border border-primary-foreground/30 px-4 py-2.5 text-sm font-bold">View members</Link></>}</div></section></div></AuthenticatedLayout>;
 }
 
+const ADMIN_BOOK_ADD_DRAFT_KEY = 'hu_admin_book_add_draft_v1';
+const ADMIN_BOOK_EDITOR_STATE_KEY = 'hu_admin_book_editor_state_v1';
+
+interface AdminBookFormValues {
+  title: string;
+  author: string;
+  type: string;
+  category: string;
+  description: string;
+  total: string;
+  year: string;
+  coverUrl: string;
+  fileUrl: string;
+}
+
+const EMPTY_ADMIN_BOOK_FORM: AdminBookFormValues = {
+  title: '',
+  author: '',
+  type: 'hardcopy',
+  category: '',
+  description: '',
+  total: '1',
+  year: '',
+  coverUrl: '',
+  fileUrl: '',
+};
+
+function readStoredJson<T>(key: string): T | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredJson(key: string, value: unknown) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function removeStoredKey(key: string) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function hasAnyBookDraftContent(form: AdminBookFormValues): boolean {
+  return Boolean(
+    form.title.trim() ||
+    form.author.trim() ||
+    form.category.trim() ||
+    form.description.trim() ||
+    form.year.trim() ||
+    form.coverUrl.trim() ||
+    form.fileUrl.trim() ||
+    form.type !== 'hardcopy' ||
+    (form.total !== '1' && form.total.trim() !== ''),
+  );
+}
+
 function AdminBooks() {
   const { openDocument, downloadDocument } = useDocumentReader();
   const query = useListBooks();
@@ -3711,8 +3780,18 @@ function AdminBooks() {
   const update = useUpdateBook();
   const del = useDeleteBook();
   const client = useQueryClient();
-  const [formOpen, setFormOpen] = useState(false);
+  const initialEditor = useMemo(
+    () =>
+      readStoredJson<{ formOpen?: boolean; editingId?: number | null; form?: Partial<AdminBookFormValues> }>(
+        ADMIN_BOOK_EDITOR_STATE_KEY,
+      ),
+    [],
+  );
+  const [formOpen, setFormOpen] = useState(() => Boolean(initialEditor?.formOpen));
   const [editing, setEditing] = useState<Book | null>(null);
+  const [editingId, setEditingId] = useState<number | null>(() =>
+    typeof initialEditor?.editingId === 'number' ? initialEditor.editingId : null,
+  );
   const [coverFile, setCoverFile] = useState<File | null>(null);
   const [bookFile, setBookFile] = useState<File | null>(null);
   const [uploadError, setUploadError] = useState('');
@@ -3722,8 +3801,54 @@ function AdminBooks() {
     : update.error instanceof Error
       ? update.error.message
       : '';
-  const empty = { title: '', author: '', type: 'hardcopy', category: '', description: '', total: '1', year: '', coverUrl: '', fileUrl: '' };
-  const [form, setForm] = useState(empty);
+  const [form, setForm] = useState<AdminBookFormValues>(() => {
+    const saved = initialEditor?.formOpen ? initialEditor.form : readStoredJson<Partial<AdminBookFormValues>>(ADMIN_BOOK_ADD_DRAFT_KEY);
+    return saved ? { ...EMPTY_ADMIN_BOOK_FORM, ...saved } : EMPTY_ADMIN_BOOK_FORM;
+  });
+
+  const activeEditing = editing ?? (editingId !== null ? query.data?.find((b) => b.id === editingId) ?? null : null);
+
+  useEffect(() => {
+    if (formOpen) {
+      writeStoredJson(ADMIN_BOOK_EDITOR_STATE_KEY, {
+        formOpen: true,
+        editingId: activeEditing?.id ?? editingId,
+        form,
+      });
+      if (editingId === null) {
+        if (hasAnyBookDraftContent(form)) {
+          writeStoredJson(ADMIN_BOOK_ADD_DRAFT_KEY, form);
+        } else {
+          removeStoredKey(ADMIN_BOOK_ADD_DRAFT_KEY);
+        }
+      }
+    } else {
+      removeStoredKey(ADMIN_BOOK_EDITOR_STATE_KEY);
+    }
+  }, [formOpen, editingId, activeEditing?.id, form]);
+
+  useEffect(() => {
+    const persistDraftSnapshot = () => {
+      if (!formOpen) return;
+      writeStoredJson(ADMIN_BOOK_EDITOR_STATE_KEY, {
+        formOpen: true,
+        editingId: activeEditing?.id ?? editingId,
+        form,
+      });
+      if (editingId === null && hasAnyBookDraftContent(form)) {
+        writeStoredJson(ADMIN_BOOK_ADD_DRAFT_KEY, form);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') persistDraftSnapshot();
+    };
+    window.addEventListener('pagehide', persistDraftSnapshot);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', persistDraftSnapshot);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [formOpen, editingId, activeEditing?.id, form]);
 
   const handleUpdateAvailability = async (bookId: number, target: number, total: number) => {
     const clamped = Math.max(0, Math.min(total, target));
@@ -3743,22 +3868,51 @@ function AdminBooks() {
 
   const openForm = (book?: Book) => {
     setEditing(book ?? null);
+    setEditingId(book ? book.id : null);
     setCoverFile(null);
     setBookFile(null);
     setUploadError('');
-    setForm(book ? {
-      title: book.title,
-      author: book.author,
-      type: book.type,
-      category: book.category,
-      description: book.description,
-      total: String(book.total),
-      year: book.year ? String(book.year) : '',
-      coverUrl: book.coverUrl ?? '',
-      fileUrl: book.fileUrl ?? '',
-    } : empty);
+    if (book) {
+      setForm({
+        title: book.title,
+        author: book.author,
+        type: book.type,
+        category: book.category,
+        description: book.description,
+        total: String(book.total),
+        year: book.year ? String(book.year) : '',
+        coverUrl: book.coverUrl ?? '',
+        fileUrl: book.fileUrl ?? '',
+      });
+    } else {
+      const savedDraft = readStoredJson<Partial<AdminBookFormValues>>(ADMIN_BOOK_ADD_DRAFT_KEY);
+      setForm(savedDraft ? { ...EMPTY_ADMIN_BOOK_FORM, ...savedDraft } : EMPTY_ADMIN_BOOK_FORM);
+    }
     setFormOpen(true);
   };
+
+  const closeKeepingDraft = () => {
+    if (editingId === null && hasAnyBookDraftContent(form)) {
+      writeStoredJson(ADMIN_BOOK_ADD_DRAFT_KEY, form);
+    }
+    removeStoredKey(ADMIN_BOOK_EDITOR_STATE_KEY);
+    setFormOpen(false);
+  };
+
+  const cancelAndDiscardForm = () => {
+    if (editingId === null) {
+      removeStoredKey(ADMIN_BOOK_ADD_DRAFT_KEY);
+    }
+    removeStoredKey(ADMIN_BOOK_EDITOR_STATE_KEY);
+    setEditing(null);
+    setEditingId(null);
+    setCoverFile(null);
+    setBookFile(null);
+    setUploadError('');
+    setForm(EMPTY_ADMIN_BOOK_FORM);
+    setFormOpen(false);
+  };
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setUploadError('');
@@ -3782,17 +3936,24 @@ function AdminBooks() {
         year: form.year ? Number(form.year) : null,
         coverUrl,
         fileUrl,
-        featured: editing?.featured ?? false,
+        featured: activeEditing?.featured ?? false,
       } as any;
       const done = () => {
+        if (!activeEditing) {
+          removeStoredKey(ADMIN_BOOK_ADD_DRAFT_KEY);
+        }
+        removeStoredKey(ADMIN_BOOK_EDITOR_STATE_KEY);
         setFormOpen(false);
+        setEditing(null);
+        setEditingId(null);
+        setForm(EMPTY_ADMIN_BOOK_FORM);
         setCoverFile(null);
         setBookFile(null);
         void client.invalidateQueries({ queryKey: getListBooksQueryKey() });
         void client.invalidateQueries({ queryKey: getListCategoriesQueryKey() });
         query.refetch();
       };
-      if (editing) update.mutate({ id: editing.id, data }, { onSuccess: done });
+      if (activeEditing) update.mutate({ id: activeEditing.id, data }, { onSuccess: done });
       else create.mutate({ data }, { onSuccess: done });
     } catch (error) {
       setUploadError(error instanceof Error ? error.message : 'The selected file could not be uploaded.');
@@ -3806,8 +3967,8 @@ function AdminBooks() {
     <PageHeading eyebrow="Collection management" title="Books" detail="Add, update, and care for the collection." action={<Button onClick={() => openForm()} data-testid="button-add-book"><Plus size={17} />Add a book</Button>} />
     {formOpen && <form onSubmit={submit} className="mb-7 grid gap-4 rounded-2xl border border-primary/20 bg-secondary/35 p-5 md:grid-cols-2">
       <div className="md:col-span-2 flex items-center justify-between">
-        <h2 className="font-serif text-xl font-bold">{editing ? 'Edit book' : 'Add a book'}</h2>
-        <button type="button" onClick={() => setFormOpen(false)} data-testid="button-close-book-form"><X size={18} /></button>
+        <h2 className="font-serif text-xl font-bold">{activeEditing ? 'Edit book' : 'Add a book'}</h2>
+        <button type="button" onClick={closeKeepingDraft} data-testid="button-close-book-form" title="Close (keeps unsaved fields)"><X size={18} /></button>
       </div>
       <Field label="Title" value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} required data-testid="input-book-title" />
       <Field label="Author" value={form.author} onChange={e => setForm({ ...form, author: e.target.value })} required data-testid="input-book-author" />
@@ -3833,16 +3994,17 @@ function AdminBooks() {
       <label className="grid gap-2 text-sm font-semibold">Cover image
         <input type="file" accept="image/png,image/jpeg,image/webp" onChange={e => setCoverFile(e.target.files?.[0] ?? null)} className="block h-11 rounded-lg border border-input bg-card px-3 py-2 text-sm font-normal" data-testid="input-book-cover-upload" />
         <span className="text-xs font-normal text-muted-foreground">{coverFile?.name ?? (form.coverUrl ? 'Current cover will be kept unless replaced.' : 'PNG, JPG, or WebP · up to 50 MB')}</span>
-        {(coverFile || form.coverUrl) && <div className="mt-1 flex items-center gap-3"><img src={coverFile ? URL.createObjectURL(coverFile) : (resolveCoverImageUrl(form.coverUrl, editing?.id) || '')} alt="Cover preview" className="h-16 w-12 rounded object-cover border border-border" /><span className="text-xs text-muted-foreground">Cover preview</span></div>}
+        {(coverFile || form.coverUrl) && <div className="mt-1 flex items-center gap-3"><img src={coverFile ? URL.createObjectURL(coverFile) : (resolveCoverImageUrl(form.coverUrl, activeEditing?.id) || '')} alt="Cover preview" className="h-16 w-12 rounded object-cover border border-border" /><span className="text-xs text-muted-foreground">Cover preview</span></div>}
       </label>
       {form.type === 'softcopy' && <label className="grid gap-2 text-sm font-semibold">Book file
         <input type="file" accept=".pdf,application/pdf,.epub,application/epub+zip,.doc,application/msword,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" required={!form.fileUrl} onChange={e => setBookFile(e.target.files?.[0] ?? null)} className="block h-11 rounded-lg border border-input bg-card px-3 py-2 text-sm font-normal" data-testid="input-book-file-upload" />
         <span className="text-xs font-normal text-muted-foreground">{bookFile?.name ?? (form.fileUrl ? 'A softcopy is already attached; select a file to replace it.' : 'PDF, EPUB, or Word document (no file size limit)')}</span>
       </label>}
       {(uploadError || saveError) && <div className="md:col-span-2 rounded-lg bg-destructive/10 p-3 text-sm text-destructive" data-testid="status-book-upload-error">{uploadError || saveError}</div>}
-      <div className="flex gap-3 md:col-span-2">
+      <div className="flex flex-wrap items-center gap-3 md:col-span-2">
         <Button type="submit" className="min-w-28 whitespace-nowrap" disabled={busy} data-testid="button-save-book">{busy ? 'Uploading & saving…' : 'Save book'}</Button>
-        <Button type="button" variant="ghost" onClick={() => setFormOpen(false)} data-testid="button-cancel-book">Cancel</Button>
+        <Button type="button" variant="ghost" onClick={cancelAndDiscardForm} data-testid="button-cancel-book">Cancel</Button>
+        {hasAnyBookDraftContent(form) && <span className="text-xs text-muted-foreground">Draft saved automatically</span>}
       </div>
     </form>}
     {query.isLoading ? <div className="grid gap-3">{[1,2,3,4].map(i => <Skeleton key={i} className="h-20" />)}</div> : query.data?.length ? <div className="overflow-hidden rounded-2xl border border-border bg-card">

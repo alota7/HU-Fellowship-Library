@@ -1,4 +1,4 @@
-const CACHE_NAME = 'logos-library-pwa-v6';
+const CACHE_NAME = 'logos-library-pwa-v7';
 const APP_SHELL = [
   './',
   './index.html',
