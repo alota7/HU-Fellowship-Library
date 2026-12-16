@@ -1,6 +1,7 @@
 import { type ReactNode, createContext, useContext, useEffect, useState, useMemo, useRef } from 'react';
 import { QueryClient, QueryClientProvider, useQueryClient, useQuery, useMutation } from '@tanstack/react-query';
 import { ErrorBoundary } from '@/components/error-boundary';
+import { InAppPdfViewer } from '@/components/in-app-pdf-viewer';
 import { Toaster } from '@/components/ui/toaster';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog';
@@ -328,15 +329,6 @@ function DocumentReaderProvider({ children }: { children: ReactNode }) {
               <span className="truncate font-serif text-sm font-bold text-foreground">{activeDoc.title}</span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <a
-                href={activeDoc.openUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-2 text-xs font-semibold text-foreground hover:bg-secondary touch-target"
-                title="Open in phone browser or PDF app"
-              >
-                <ArrowUpRight size={14} /> <span className="hidden xs:inline sm:inline">Viewer</span>
-              </a>
               <button
                 type="button"
                 disabled={busyKey === `${activeDoc.idKey}-dl`}
@@ -348,20 +340,61 @@ function DocumentReaderProvider({ children }: { children: ReactNode }) {
                     filename: activeDoc.filename || activeDoc.title,
                   })
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-2 text-xs font-bold text-primary-foreground hover:opacity-95 touch-target"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-2 text-xs font-bold text-primary-foreground hover:opacity-95 touch-target disabled:opacity-60"
               >
                 <Download size={14} /> Download
               </button>
             </div>
           </header>
-          <div className="border-b border-border bg-secondary/50 px-3 py-1.5 text-center text-[11px] text-muted-foreground sm:hidden">
-            If your phone doesn&apos;t preview PDFs inside this screen, tap <strong>Viewer</strong> or <strong>Download</strong> above.
-          </div>
-          <iframe
-            src={activeDoc.openUrl}
-            title={activeDoc.title}
-            className="w-full flex-1 border-0 bg-white"
-          />
+          {(() => {
+            const rawName = (activeDoc.filename || activeDoc.openUrl.split('?')[0] || '').toLowerCase();
+            const isImage = /\.(png|jpe?g|webp|gif|svg)$/i.test(rawName);
+            const isOffice = /\.(docx?|pptx?|xlsx?|odt|rtf)$/i.test(rawName);
+            const triggerDownload = () =>
+              void downloadDocument({
+                idKey: `${activeDoc.idKey}-dl`,
+                downloadJsonUrl: activeDoc.downloadJsonUrl,
+                fallbackDownloadUrl: activeDoc.fallbackDownloadUrl,
+                filename: activeDoc.filename || activeDoc.title,
+              });
+
+            if (isImage) {
+              return (
+                <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-zinc-200 p-4 dark:bg-zinc-900">
+                  <img src={activeDoc.openUrl} alt={activeDoc.title} className="max-h-full max-w-full rounded-md object-contain shadow-md" />
+                </div>
+              );
+            }
+            if (isOffice) {
+              return (
+                <div className="flex min-h-0 flex-1 items-center justify-center bg-zinc-100 p-6 dark:bg-zinc-900">
+                  <div className="flex max-w-md flex-col items-center gap-4 rounded-2xl border border-border bg-card p-6 text-center shadow-sm">
+                    <FileText size={32} className="text-primary" />
+                    <div className="space-y-1">
+                      <h3 className="font-serif text-lg font-bold text-foreground">{activeDoc.title}</h3>
+                      <p className="text-xs text-muted-foreground">This document format cannot be rendered inline. Download it to read on your device.</p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busyKey === `${activeDoc.idKey}-dl`}
+                      onClick={triggerDownload}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-xs font-bold text-primary-foreground hover:opacity-95 disabled:opacity-60"
+                    >
+                      <Download size={14} /> Download file
+                    </button>
+                  </div>
+                </div>
+              );
+            }
+            return (
+              <InAppPdfViewer
+                url={activeDoc.openUrl}
+                title={activeDoc.title}
+                onDownload={triggerDownload}
+                downloading={busyKey === `${activeDoc.idKey}-dl`}
+              />
+            );
+          })()}
         </div>
       )}
     </DocumentReaderContext.Provider>
