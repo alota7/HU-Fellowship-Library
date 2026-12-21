@@ -15,6 +15,8 @@ export interface BookInput {
   type: BookInputType;
   /** @minLength 1 */
   category: string;
+  /** @nullable */
+  language?: string | null;
   /** @minLength 1 */
   description: string;
   /** @nullable */

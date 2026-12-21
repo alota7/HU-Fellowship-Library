@@ -168,6 +168,8 @@ export interface Book {
   author: string;
   type: BookType;
   category: string;
+  /** @nullable */
+  language?: string | null;
   description: string;
   /** @nullable */
   isbn?: string | null;
@@ -200,6 +202,8 @@ export interface BookInput {
   type: BookInputType;
   /** @minLength 1 */
   category: string;
+  /** @nullable */
+  language?: string | null;
   /** @minLength 1 */
   description: string;
   /** @nullable */
@@ -339,6 +343,7 @@ export type CategoryParameter = string;
 export type ListBooksParams = {
 search?: SearchParameter;
 category?: CategoryParameter;
+language?: string;
 type?: ListBooksType;
 };
 

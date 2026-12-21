@@ -214,6 +214,10 @@ paths:
       parameters:
         - $ref: "#/components/parameters/Search"
         - $ref: "#/components/parameters/Category"
+        - name: language
+          in: query
+          schema:
+            type: string
         - name: type
           in: query
           schema:
@@ -688,6 +692,7 @@ components:
         author: { type: string }
         type: { type: string, enum: [hardcopy, softcopy] }
         category: { type: string }
+        language: { type: ["string", "null"] }
         description: { type: string }
         isbn: { type: ["string", "null"] }
         publisher: { type: ["string", "null"] }
@@ -705,6 +710,7 @@ components:
         author: { type: string, minLength: 1 }
         type: { type: string, enum: [hardcopy, softcopy] }
         category: { type: string, minLength: 1 }
+        language: { type: ["string", "null"] }
         description: { type: string, minLength: 1 }
         isbn: { type: ["string", "null"] }
         publisher: { type: ["string", "null"] }

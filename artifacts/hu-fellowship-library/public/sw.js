@@ -1,7 +1,8 @@
-const CACHE_NAME = 'logos-library-pwa-v7';
+const CACHE_NAME = 'logos-library-pwa-v9';
 const APP_SHELL = [
   './',
   './index.html',
+  './theme-init.js',
   './manifest.webmanifest',
   './hu-logo.png',
   './pwa-192x192.png',

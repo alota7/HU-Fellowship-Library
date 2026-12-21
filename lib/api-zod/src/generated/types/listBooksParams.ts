@@ -12,5 +12,6 @@ import type { SearchParameter } from './searchParameter';
 export type ListBooksParams = {
 search?: SearchParameter;
 category?: CategoryParameter;
+language?: string;
 type?: ListBooksType;
 };

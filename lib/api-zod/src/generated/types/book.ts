@@ -13,6 +13,8 @@ export interface Book {
   author: string;
   type: BookType;
   category: string;
+  /** @nullable */
+  language?: string | null;
   description: string;
   /** @nullable */
   isbn?: string | null;

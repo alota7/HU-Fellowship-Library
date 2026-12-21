@@ -24,9 +24,18 @@ import type { Book, BorrowingRequest, DashboardSummary, StudyNote, User } from '
 import { Link, Route, Switch, useLocation, useParams } from 'wouter';
 import logoAsset from '@/assets/hu-logo.png';
 
-const AUTH_TOKEN_KEY = 'hu_session_token';
 const AUTH_USER_KEY = 'hu_auth_user';
 const LAST_ROUTE_KEY = 'hu_last_route';
+const LEGACY_AUTH_TOKEN_KEY = 'hu_session_token';
+
+// Remove any legacy browser-readable session token from localStorage; auth uses HttpOnly cookies.
+if (typeof window !== 'undefined') {
+  try {
+    window.localStorage.removeItem(LEGACY_AUTH_TOKEN_KEY);
+  } catch {
+    // Ignore storage access restrictions
+  }
+}
 
 function getStoredLastRoute(role: User['role']): string | null {
   if (typeof window === 'undefined') return null;
@@ -47,29 +56,6 @@ function setStoredLastRoute(route: string | null) {
       window.localStorage.setItem(LAST_ROUTE_KEY, route);
     } else if (route === null) {
       window.localStorage.removeItem(LAST_ROUTE_KEY);
-    }
-  } catch {
-    // Ignore storage access restrictions
-  }
-}
-
-function getStoredSessionToken(): string | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const token = window.localStorage.getItem(AUTH_TOKEN_KEY);
-    return token && token.trim() ? token.trim() : null;
-  } catch {
-    return null;
-  }
-}
-
-function setStoredSessionToken(token: string | null) {
-  if (typeof window === 'undefined') return;
-  try {
-    if (token && token.trim()) {
-      window.localStorage.setItem(AUTH_TOKEN_KEY, token.trim());
-    } else {
-      window.localStorage.removeItem(AUTH_TOKEN_KEY);
     }
   } catch {
     // Ignore storage access restrictions
@@ -103,15 +89,18 @@ function setStoredAuthUser(user: User | null) {
   }
 }
 
-function persistAuthSession(user: User, token?: string | null) {
+function persistAuthSession(user: User) {
   setStoredAuthUser(user);
-  if (typeof token === 'string' && token.trim()) {
-    setStoredSessionToken(token);
-  }
 }
 
 function clearStoredAuthSession() {
-  setStoredSessionToken(null);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem(LEGACY_AUTH_TOKEN_KEY);
+    } catch {
+      // Ignore storage access restrictions
+    }
+  }
   setStoredAuthUser(null);
   setStoredLastRoute(null);
 }
@@ -125,19 +114,13 @@ function isUnauthorizedError(error: unknown): boolean {
 }
 
 async function authedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<globalThis.Response> {
-  const headers = new Headers(init.headers ?? undefined);
-  const token = getStoredSessionToken();
-  if (token && !headers.has('authorization')) {
-    headers.set('authorization', `Bearer ${token}`);
-  }
   return fetch(input, {
     ...init,
     credentials: init.credentials ?? 'include',
-    headers,
   });
 }
 
-setAuthTokenGetter(() => getStoredSessionToken());
+setAuthTokenGetter(null);
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -177,7 +160,7 @@ function useAuthSession(options?: { enabled?: boolean; refetchOnWindowFocus?: bo
 
   useEffect(() => {
     if (query.isError && isUnauthorizedError(query.error)) {
-      const hadCached = Boolean(getStoredAuthUser() || getStoredSessionToken() || qc.getQueryData(getGetCurrentUserQueryKey()));
+      const hadCached = Boolean(getStoredAuthUser() || qc.getQueryData(getGetCurrentUserQueryKey()));
       clearStoredAuthSession();
       if (hadCached) {
         qc.setQueryData(getGetCurrentUserQueryKey(), null);
@@ -522,11 +505,13 @@ const previewMember: User = {
   schoolYear: '3rd year',
   emailVerified: true,
 };
+const BOOK_LANGUAGE_OPTIONS = ['Amharic', 'English', 'Afaan Oromo', 'Tigrigna', 'Wolaytta', 'Sidama'] as const;
+
 const previewBooks: Book[] = [
-  { id: -1, title: 'Knowing God', author: 'J. I. Packer', type: 'hardcopy', category: 'Christian Living', description: 'A sample book for dashboard layout previews.', year: 1973, available: 2, total: 4, featured: true },
-  { id: -2, title: 'The Cost of Discipleship', author: 'Dietrich Bonhoeffer', type: 'hardcopy', category: 'Bible Study', description: 'A sample book for dashboard layout previews.', year: 1937, available: 1, total: 3, featured: true },
-  { id: -3, title: 'Celebration of Discipline', author: 'Richard J. Foster', type: 'softcopy', category: 'Spiritual Formation', description: 'A sample book for dashboard layout previews.', year: 1978, available: 0, total: 2, featured: true },
-  { id: -4, title: 'On the Incarnation', author: 'Athanasius of Alexandria', type: 'softcopy', category: 'Christology', description: 'A foundational theological reflection on Christ becoming man.', year: 400, available: 1, total: 1, featured: true },
+  { id: -1, title: 'Knowing God', author: 'J. I. Packer', type: 'hardcopy', category: 'Christian Living', language: 'English', description: 'A sample book for dashboard layout previews.', year: 1973, available: 2, total: 4, featured: true },
+  { id: -2, title: 'The Cost of Discipleship', author: 'Dietrich Bonhoeffer', type: 'hardcopy', category: 'Bible Study', language: 'English', description: 'A sample book for dashboard layout previews.', year: 1937, available: 1, total: 3, featured: true },
+  { id: -3, title: 'Celebration of Discipline', author: 'Richard J. Foster', type: 'softcopy', category: 'Spiritual Formation', language: 'English', description: 'A sample book for dashboard layout previews.', year: 1978, available: 0, total: 2, featured: true },
+  { id: -4, title: 'On the Incarnation', author: 'Athanasius of Alexandria', type: 'softcopy', category: 'Christology', language: 'English', description: 'A foundational theological reflection on Christ becoming man.', year: 400, available: 1, total: 1, featured: true },
 ];
 const previewBorrowingRequests: BorrowingRequest[] = [
   { id: -1, book: previewBooks[0], member: { ...previewMember, id: -3, name: 'Mekdes Alemu', email: 'mekdes@example.test' }, status: 'pending', requestedAt: '2026-11-11T09:30:00.000Z', rejectionReason: null },
@@ -646,10 +631,11 @@ function CategoryInput({
 
   return (
     <div ref={containerRef} className="relative grid gap-2 text-sm font-semibold text-foreground">
-      <label className="grid gap-2">
-        {label}
+      <div className="grid gap-2">
+        <label htmlFor={testId ? `${testId}-input` : undefined}>{label}</label>
         <div className="relative flex items-center">
           <input
+            id={testId ? `${testId}-input` : undefined}
             type="text"
             value={value}
             onFocus={() => {
@@ -679,8 +665,7 @@ function CategoryInput({
             type="button"
             tabIndex={-1}
             aria-label="Toggle category choices"
-            onMouseDown={(e) => {
-              e.preventDefault();
+            onClick={() => {
               setOpen((prev) => !prev);
               setFiltering(false);
             }}
@@ -689,7 +674,7 @@ function CategoryInput({
             <ChevronDown size={16} className={`transition-transform ${open ? 'rotate-180' : ''}`} />
           </button>
         </div>
-      </label>
+      </div>
 
       {open && (
         <div className="absolute left-0 right-0 top-[calc(100%+4px)] z-40 max-h-56 overflow-y-auto rounded-xl border border-border bg-card p-1.5 shadow-xl">
@@ -1355,9 +1340,8 @@ function Login() {
       { data: { email: cleanEmail, password } },
       {
         onSuccess: (data) => {
-          const token = (data as { token?: string }).token;
           qc.clear();
-          persistAuthSession(data.user, token);
+          persistAuthSession(data.user);
           qc.setQueryData(getGetCurrentUserQueryKey(), data.user);
           const fallback = data.user.role === 'admin' ? '/admin/dashboard' : '/member/dashboard';
           setLocation(getStoredLastRoute(data.user.role) || fallback, { replace: true });
@@ -1448,9 +1432,8 @@ function GoogleAuthCallback() {
       { data: { code } },
       {
         onSuccess: (data) => {
-          const token = (data as { token?: string }).token;
           qc.clear();
-          persistAuthSession(data.user, token);
+          persistAuthSession(data.user);
           qc.setQueryData(getGetCurrentUserQueryKey(), data.user);
           const fallback = data.user.role === 'admin' ? '/admin/dashboard' : '/member/dashboard';
           setLocation(getStoredLastRoute(data.user.role) || fallback, { replace: true });
@@ -1600,10 +1583,9 @@ function Register() {
       },
       {
         onSuccess: (data: any) => {
-          const token = data?.token as string | undefined;
           queryClient.clear();
           if (data?.user) {
-            persistAuthSession(data.user, token);
+            persistAuthSession(data.user);
           }
           queryClient.setQueryData(getGetCurrentUserQueryKey(), data?.user);
           setLocation(data?.user?.role === 'admin' ? '/admin/dashboard' : '/member/dashboard', { replace: true });
@@ -2879,6 +2861,7 @@ function MemberBooks() {
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [category, setCategory] = useState('');
+  const [language, setLanguage] = useState('');
   const [type, setType] = useState('');
   const [viewMode, setViewMode] = useState<'store' | 'grid'>('store');
 
@@ -2893,6 +2876,7 @@ function MemberBooks() {
     {
       search: debouncedSearch.trim() || undefined,
       category: category || undefined,
+      language: language || undefined,
       type: (type || undefined) as any,
     },
     {
@@ -2900,6 +2884,7 @@ function MemberBooks() {
         queryKey: getListBooksQueryKey({
           search: debouncedSearch.trim() || undefined,
           category: category || undefined,
+          language: language || undefined,
           type: (type || undefined) as any,
         }),
         placeholderData: (prev: any) => prev,
@@ -2909,6 +2894,13 @@ function MemberBooks() {
   const cats = useListCategories();
   const books = Array.isArray(query.data) ? query.data : [];
   const categoriesList = Array.isArray(cats.data) ? cats.data : [];
+  const languageOptions = useMemo(() => {
+    const set = new Set<string>(BOOK_LANGUAGE_OPTIONS);
+    for (const b of books) {
+      if (b.language?.trim()) set.add(b.language.trim());
+    }
+    return Array.from(set);
+  }, [books]);
 
   const booksByCategory: Record<string, Book[]> = {};
   if (category) {
@@ -2955,7 +2947,7 @@ function MemberBooks() {
         }
       />
 
-      <div className="mb-8 grid gap-3 rounded-2xl border border-border bg-card p-4 md:grid-cols-[1fr_180px_150px]">
+      <div className="mb-8 grid gap-3 rounded-2xl border border-border bg-card p-4 md:grid-cols-[1fr_170px_150px_140px]">
         <label className="relative block">
           <Search size={17} className="absolute left-3 top-3.5 text-muted-foreground" />
           <input
@@ -2973,6 +2965,10 @@ function MemberBooks() {
           <option value="">{lang === 'am' ? 'ሁሉም ምድቦች' : 'All categories'}</option>
           {categoriesList.map(c => <option key={c.id} value={c.name}>{c.name}</option>)}
         </select>
+        <select value={language} onChange={e => setLanguage(e.target.value)} data-testid="select-book-language" className="h-11 rounded-lg border border-input bg-background px-3 text-sm outline-none">
+          <option value="">All languages</option>
+          {languageOptions.map(opt => <option key={opt} value={opt}>{opt}</option>)}
+        </select>
         <select value={type} onChange={e => setType(e.target.value)} data-testid="select-book-type" className="h-11 rounded-lg border border-input bg-background px-3 text-sm outline-none">
           <option value="">All formats</option>
           <option value="hardcopy">Hardcopy</option>
@@ -2989,11 +2985,11 @@ function MemberBooks() {
       ) : books.length ? (
         viewMode === 'store' ? (
           <div className="space-y-8 sm:space-y-10">
-            {category || search ? (
+            {category || language || search ? (
               <div>
                 <div className="mb-3 sm:mb-4 flex items-center justify-between">
                   <h3 className="font-serif text-lg sm:text-2xl font-bold text-foreground">
-                    {category || 'Search Results'}
+                    {category || language || 'Search Results'}
                   </h3>
                   <span className="text-xs sm:text-sm font-semibold text-muted-foreground">
                     {books.length} {books.length === 1 ? 'book' : 'books'}
@@ -3045,8 +3041,8 @@ function MemberBooks() {
         <EmptyState
           icon={Search}
           title="No books found"
-          detail="Try a different title, author, or category."
-          action={<Button variant="soft" onClick={() => { setSearch(''); setCategory(''); setType(''); }} data-testid="button-clear-search">Clear filters</Button>}
+          detail="Try a different title, author, category, or language."
+          action={<Button variant="soft" onClick={() => { setSearch(''); setCategory(''); setLanguage(''); setType(''); }} data-testid="button-clear-search">Clear filters</Button>}
         />
       )}
     </AuthenticatedLayout>
@@ -3115,10 +3111,14 @@ function BookDetail() {
           </div>
           <h1 className="mt-3 font-serif text-2xl sm:text-3xl lg:text-4xl font-bold leading-snug">{item.title}</h1>
           <p className="mt-3 text-lg text-muted-foreground">by {item.author}</p>
-          <div className="mt-8 grid gap-5 border-y border-border py-6 sm:grid-cols-3">
+          <div className="mt-8 grid gap-5 border-y border-border py-6 sm:grid-cols-4">
             <div>
               <div className="text-xs uppercase tracking-wider text-muted-foreground">Category</div>
               <div className="mt-1 font-semibold">{item.category}</div>
+            </div>
+            <div>
+              <div className="text-xs uppercase tracking-wider text-muted-foreground">Language</div>
+              <div className="mt-1 font-semibold">{item.language || '—'}</div>
             </div>
             <div>
               <div className="text-xs uppercase tracking-wider text-muted-foreground">Published</div>
@@ -3711,6 +3711,7 @@ interface AdminBookFormValues {
   author: string;
   type: string;
   category: string;
+  language: string;
   description: string;
   total: string;
   year: string;
@@ -3723,6 +3724,7 @@ const EMPTY_ADMIN_BOOK_FORM: AdminBookFormValues = {
   author: '',
   type: 'hardcopy',
   category: '',
+  language: '',
   description: '',
   total: '1',
   year: '',
@@ -3763,6 +3765,7 @@ function hasAnyBookDraftContent(form: AdminBookFormValues): boolean {
     form.title.trim() ||
     form.author.trim() ||
     form.category.trim() ||
+    form.language.trim() ||
     form.description.trim() ||
     form.year.trim() ||
     form.coverUrl.trim() ||
@@ -3878,6 +3881,7 @@ function AdminBooks() {
         author: book.author,
         type: book.type,
         category: book.category,
+        language: book.language ?? '',
         description: book.description,
         total: String(book.total),
         year: book.year ? String(book.year) : '',
@@ -3932,6 +3936,7 @@ function AdminBooks() {
       const data = {
         ...form,
         category,
+        language: form.language.trim() || null,
         total: Number(form.total),
         year: form.year ? Number(form.year) : null,
         coverUrl,
@@ -3988,6 +3993,41 @@ function AdminBooks() {
         helperText="Pick an existing category or type a new one directly."
         testId="select-admin-book-category"
       />
+      <label className="grid gap-2 text-sm font-semibold">Language
+        <select
+          value={
+            !form.language
+              ? ''
+              : (BOOK_LANGUAGE_OPTIONS as readonly string[]).includes(form.language)
+                ? form.language
+                : '__other__'
+          }
+          onChange={e => {
+            const val = e.target.value;
+            setForm({ ...form, language: val === '__other__' ? 'Other' : val });
+          }}
+          className="h-11 rounded-lg border border-input bg-card px-3 font-normal"
+          data-testid="select-admin-book-language"
+        >
+          <option value="">Select language…</option>
+          {BOOK_LANGUAGE_OPTIONS.map(opt => (
+            <option key={opt} value={opt}>{opt}</option>
+          ))}
+          <option value="__other__">Other (specify)</option>
+        </select>
+        {form.language && !(BOOK_LANGUAGE_OPTIONS as readonly string[]).includes(form.language) && (
+          <input
+            type="text"
+            value={form.language === 'Other' ? '' : form.language}
+            onChange={e => setForm({ ...form, language: e.target.value || 'Other' })}
+            placeholder="Write book language…"
+            maxLength={40}
+            className="h-10 rounded-lg border border-input bg-card px-3 text-sm font-normal"
+            data-testid="input-admin-book-language-custom"
+          />
+        )}
+        <span className="text-xs font-normal text-muted-foreground">Choose the language this book is written in.</span>
+      </label>
       <Field label="Total copies" type="number" min="0" value={form.total} onChange={e => setForm({ ...form, total: e.target.value })} required data-testid="input-book-total" />
       <Field label="Year" type="number" value={form.year} onChange={e => setForm({ ...form, year: e.target.value })} data-testid="input-book-year" />
       <div className="md:col-span-2"><TextAreaField label="Description" value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} required data-testid="textarea-book-description" /></div>
@@ -4011,7 +4051,7 @@ function AdminBooks() {
       <div className="hidden grid-cols-[1fr_160px_130px_110px_90px] gap-4 border-b border-border bg-secondary/40 px-5 py-3 text-[10px] font-bold uppercase tracking-wider text-muted-foreground sm:grid"><span>Title</span><span>Category</span><span>Format</span><span>Availability</span><span /></div>
       {query.data.map(book => <div key={book.id} className="grid gap-3 border-b border-border p-4 last:border-0 sm:grid-cols-[1fr_160px_130px_110px_90px] sm:items-center sm:gap-4 sm:px-5">
         <div className="flex items-center gap-3"><div className="h-12 w-9 shrink-0 overflow-hidden rounded"><BookCover book={book} className="h-full w-full" /></div><div className="min-w-0"><div className="truncate font-serif font-bold">{book.title}</div><div className="truncate text-xs text-muted-foreground">{book.author}</div></div></div>
-        <span className="text-sm text-muted-foreground">{book.category}</span><span className="text-xs font-mono uppercase">{book.type}</span>{book.type === 'softcopy' ? <span className="text-xs font-mono text-muted-foreground">—</span> : <div className="flex items-center gap-1.5"><button type="button" onClick={() => handleUpdateAvailability(book.id, book.available - 1, book.total)} disabled={book.available <= 0} className="h-6 w-6 rounded border border-border bg-secondary hover:bg-secondary/80 text-xs font-bold disabled:opacity-30 flex items-center justify-center cursor-pointer shadow-xs" title="Decrease available copies (-1)">-</button><Status tone={book.available ? 'good' : 'bad'}>{book.available}/{book.total}</Status><button type="button" onClick={() => handleUpdateAvailability(book.id, book.available + 1, book.total)} disabled={book.available >= book.total} className="h-6 w-6 rounded border border-border bg-secondary hover:bg-secondary/80 text-xs font-bold disabled:opacity-30 flex items-center justify-center cursor-pointer shadow-xs" title="Increase available copies (+1)">+</button></div>}
+        <span className="text-sm text-muted-foreground">{book.category}{book.language ? <span className="block text-xs text-muted-foreground/80">{book.language}</span> : null}</span><span className="text-xs font-mono uppercase">{book.type}</span>{book.type === 'softcopy' ? <span className="text-xs font-mono text-muted-foreground">—</span> : <div className="flex items-center gap-1.5"><button type="button" onClick={() => handleUpdateAvailability(book.id, book.available - 1, book.total)} disabled={book.available <= 0} className="h-6 w-6 rounded border border-border bg-secondary hover:bg-secondary/80 text-xs font-bold disabled:opacity-30 flex items-center justify-center cursor-pointer shadow-xs" title="Decrease available copies (-1)">-</button><Status tone={book.available ? 'good' : 'bad'}>{book.available}/{book.total}</Status><button type="button" onClick={() => handleUpdateAvailability(book.id, book.available + 1, book.total)} disabled={book.available >= book.total} className="h-6 w-6 rounded border border-border bg-secondary hover:bg-secondary/80 text-xs font-bold disabled:opacity-30 flex items-center justify-center cursor-pointer shadow-xs" title="Increase available copies (+1)">+</button></div>}
         <div className="flex gap-1">{book.type === 'softcopy' && book.fileUrl && <><button type="button" onClick={() => void openDocument(bookReaderOptions(book))} title="Open online" className="rounded p-2 text-primary hover:bg-primary/10" data-testid={`link-book-open-${book.id}`}><Eye size={16} /></button><button type="button" onClick={() => { const opts = bookReaderOptions(book); void downloadDocument({ idKey: `book-dl-${book.id}`, downloadJsonUrl: opts.downloadJsonUrl, fallbackDownloadUrl: opts.fallbackDownloadUrl, filename: book.title }); }} title="Download file" className="rounded p-2 text-primary hover:bg-primary/10" data-testid={`link-book-file-${book.id}`}><Download size={16} /></button></>}<button onClick={() => openForm(book)} title="Edit book" data-testid={`button-edit-book-${book.id}`} className="rounded p-2 text-muted-foreground hover:bg-secondary hover:text-primary"><Pencil size={16} /></button><button onClick={() => { if (window.confirm('Remove this book from the collection?')) del.mutate({ id: book.id }, { onSuccess: () => client.invalidateQueries({ queryKey: getListBooksQueryKey() }) }); }} title="Delete book" data-testid={`button-delete-book-${book.id}`} className="rounded p-2 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"><X size={16} /></button></div>
       </div>)}
     </div> : <EmptyState icon={BookOpen} title="Your collection is empty" detail="Add the first book to give members somewhere to begin." action={<Button onClick={() => openForm()} data-testid="button-empty-add-book"><Plus size={17} />Add a book</Button>} />}

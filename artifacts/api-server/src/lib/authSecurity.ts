@@ -62,7 +62,7 @@ export function verifyPassword(
   password: string,
   storedHash: string,
 ): { valid: boolean; needsRehash: boolean } {
-  if (!storedHash || typeof password !== "string") {
+  if (!storedHash || typeof password !== "string" || password.length === 0 || password.length > 1024) {
     return { valid: false, needsRehash: false };
   }
 
@@ -90,20 +90,54 @@ export function verifyPassword(
   return { valid, needsRehash: valid };
 }
 
+function isProductionRuntime(): boolean {
+  return process.env.VERCEL === "1" || process.env.NODE_ENV === "production";
+}
+
+let warnedMissingOtpSecret = false;
+let warnedMissingResetSecret = false;
+
+function deriveRuntimeFallbackSecret(purpose: string): string {
+  const deploymentEntropy =
+    process.env.GOOGLE_CLIENT_SECRET?.trim() ||
+    process.env.B2_APPLICATION_KEY?.trim() ||
+    process.env.DATABASE_URL?.trim();
+
+  if (deploymentEntropy) {
+    return crypto
+      .createHmac("sha256", `logos-library:${purpose}`)
+      .update(deploymentEntropy)
+      .digest("hex");
+  }
+
+  if (isProductionRuntime()) {
+    throw new Error(`Server misconfiguration: ${purpose} or SESSION_SECRET must be configured.`);
+  }
+  return `dev-only-${purpose}-change-in-production`;
+}
+
 function getOtpSecret(): string {
-  return (
+  const secret =
     process.env.OTP_HASH_SECRET?.trim() ||
-    process.env.SESSION_SECRET?.trim() ||
-    "dev-only-otp-secret-change-in-production"
-  );
+    process.env.SESSION_SECRET?.trim();
+  if (secret) return secret;
+  if (isProductionRuntime() && !warnedMissingOtpSecret) {
+    warnedMissingOtpSecret = true;
+    console.warn("[SECURITY] OTP_HASH_SECRET / SESSION_SECRET is unset; set dedicated secrets in Vercel env.");
+  }
+  return deriveRuntimeFallbackSecret("otp-secret");
 }
 
 function getResetTokenSecret(): string {
-  return (
+  const secret =
     process.env.RESET_TOKEN_SECRET?.trim() ||
-    process.env.SESSION_SECRET?.trim() ||
-    "dev-only-reset-secret-change-in-production"
-  );
+    process.env.SESSION_SECRET?.trim();
+  if (secret) return secret;
+  if (isProductionRuntime() && !warnedMissingResetSecret) {
+    warnedMissingResetSecret = true;
+    console.warn("[SECURITY] RESET_TOKEN_SECRET / SESSION_SECRET is unset; set dedicated secrets in Vercel env.");
+  }
+  return deriveRuntimeFallbackSecret("reset-token-secret");
 }
 
 export function hashOtpCode(userId: number, email: string, salt: string, code: string): string {

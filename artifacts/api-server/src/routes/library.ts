@@ -2,7 +2,7 @@ import { Router, type IRouter, type Request, type Response } from "express";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { eq, and, gt, desc, isNull, or } from "drizzle-orm";
+import { eq, and, gt, desc, isNull, or, sql, ne } from "drizzle-orm";
 import { OAuth2Client } from "google-auth-library";
 import { sendPasswordChangedEmail, sendPasswordResetEmail } from "../email.js";
 import {
@@ -18,6 +18,13 @@ import {
   verifyOtpHash,
   verifyPassword,
 } from "../lib/authSecurity.js";
+import {
+  getClientIp,
+  getTrustedRequestOrigin,
+  isAllowedOrigin,
+  parsePositiveIntId,
+  safeDecodeURIComponent,
+} from "../lib/httpSecurity.js";
 import { checkDbRateLimit } from "../lib/rateLimit.js";
 import {
   createPresignedDownloadUrl,
@@ -38,6 +45,7 @@ import {
   librarySessions,
   libraryPasswordResetOtps,
   libraryOAuthStates,
+  libraryRateLimits,
 } from "@workspace/db";
 import {
   CreateBookBody,
@@ -59,6 +67,7 @@ type Book = {
   author: string;
   type: "hardcopy" | "softcopy";
   category: string;
+  language: string | null;
   description: string;
   isbn: string | null;
   publisher: string | null;
@@ -79,51 +88,45 @@ const RESET_TOKEN_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes
 const OAUTH_STATE_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes
 const OAUTH_LOGIN_CODE_EXPIRY_MS = 2 * 60 * 1000; // 2 minutes
 const OAUTH_REGISTER_TICKET_EXPIRY_MS = 15 * 60 * 1000; // 15 minutes
-const runtimeAvailability = new Map<number, number>();
-const requests: Array<{
-  id: number;
-  book: Book;
-  member: User;
-  status: "pending" | "approved" | "rejected";
-  requestedAt: string;
-  rejectionReason: string | null;
-}> = [];
-const borrowings: Array<{
-  id: number;
-  book: Book;
-  dueDate: string;
-  status: "borrowed" | "returned" | "overdue";
-  borrowedAt: string;
-  returnedAt: string | null;
-}> = [];
 
 export async function initializeLibraryData() {
-  await db
-    .insert(libraryUsers)
-    .values([
-      {
-        name: "Library Administrator",
-        email: "samakms77@gmail.com",
-        role: "admin",
-        department: "HU Fellowship",
-        schoolYear: "Alumni",
-        emailVerified: true,
-        passwordHash:
-          "1376571567b1952226779a2bc9a425d3cfa132c3a6d137b21c03df8829869edd797cb492e1a3c45d89ae558bf0943518d3df03bf1848b04b465da0407f5b46da",
-      },
-      {
-        name: "Fellowship Member",
-        email: "member@example.com",
-        role: "member",
-        department: "Theology",
-        schoolYear: "3rd year",
-        phone: "+251911223344",
-        emailVerified: true,
-        passwordHash:
-          "284072cfad402ff6e90ed5f57e2b23455a81d14c2c3d8dd0d7c9ab70c00633a558124c146f6104d3a99663a57d33fedbe62776f9174be6b5b2d097aa5d0c8ddf",
-      },
-    ])
-    .onConflictDoNothing({ target: libraryUsers.email });
+  const isProd = process.env.VERCEL === "1" || process.env.NODE_ENV === "production";
+  const allowDemoSeed = !isProd && process.env.DISABLE_DEV_SEED !== "true";
+
+  if (allowDemoSeed) {
+    const existingUsers = await db.select({ id: libraryUsers.id }).from(libraryUsers).limit(1);
+    if (existingUsers.length === 0) {
+      const seedAdminPassword =
+        process.env.SEED_ADMIN_PASSWORD?.trim() || crypto.randomBytes(18).toString("hex");
+      const seedMemberPassword =
+        process.env.SEED_MEMBER_PASSWORD?.trim() || crypto.randomBytes(18).toString("hex");
+
+      await db
+        .insert(libraryUsers)
+        .values([
+          {
+            name: "Library Administrator",
+            email: "samakms77@gmail.com",
+            role: "admin",
+            department: "HU Fellowship",
+            schoolYear: "Alumni",
+            emailVerified: true,
+            passwordHash: hashPassword(seedAdminPassword),
+          },
+          {
+            name: "Fellowship Member",
+            email: "member@example.com",
+            role: "member",
+            department: "Theology",
+            schoolYear: "3rd year",
+            phone: "+251911223344",
+            emailVerified: true,
+            passwordHash: hashPassword(seedMemberPassword),
+          },
+        ])
+        .onConflictDoNothing({ target: libraryUsers.email });
+    }
+  }
   await db
     .insert(libraryCategories)
     .values([
@@ -169,7 +172,7 @@ function publicBook(row: typeof libraryBooks.$inferSelect, includeFileRef = true
   return {
     ...row,
     fileUrl: includeFileRef ? row.fileUrl : null,
-    available: runtimeAvailability.get(row.id) ?? row.available,
+    available: row.available,
   };
 }
 
@@ -228,6 +231,7 @@ function attachSessionCookie(req: Request, res: Response, token: string, expires
 }
 
 async function querySessionRow(token: string) {
+  const tokenHash = hashOpaqueToken(token);
   const [row] = await db
     .select({
       user: libraryUsers,
@@ -235,8 +239,26 @@ async function querySessionRow(token: string) {
     })
     .from(librarySessions)
     .innerJoin(libraryUsers, eq(libraryUsers.id, librarySessions.userId))
-    .where(and(eq(librarySessions.token, token), gt(librarySessions.expiresAt, new Date())))
+    .where(
+      and(
+        or(eq(librarySessions.token, tokenHash), eq(librarySessions.token, token)),
+        gt(librarySessions.expiresAt, new Date()),
+      ),
+    )
     .limit(1);
+
+  if (row && row.session.token === token && token !== tokenHash) {
+    try {
+      await db
+        .update(librarySessions)
+        .set({ token: tokenHash })
+        .where(eq(librarySessions.token, token));
+      row.session.token = tokenHash;
+    } catch {
+      // Non-fatal if transparent hash migration hits conflict or transient failure
+    }
+  }
+
   return row;
 }
 
@@ -254,6 +276,7 @@ router.use(async (req: any, res, next) => {
       if (row?.user) {
         const expiresAtMs = row.session.expiresAt.getTime();
         req.user = row.user;
+        req.sessionRecordKey = row.session.token;
         if (expiresAtMs - nowMs < SESSION_REFRESH_THRESHOLD_MS) {
           const nextExpires = new Date(nowMs + SESSION_TTL_MS);
           attachSessionCookie(req, res, token, nextExpires);
@@ -261,7 +284,7 @@ router.use(async (req: any, res, next) => {
             await db
               .update(librarySessions)
               .set({ expiresAt: nextExpires })
-              .where(eq(librarySessions.token, token));
+              .where(eq(librarySessions.token, row.session.token));
           } catch {
             // Non-fatal if renewal write fails transiently
           }
@@ -336,12 +359,13 @@ function isHttpsRequest(req: Request): boolean {
 
 async function createAndAttachSession(req: Request, res: Response, user: User): Promise<string> {
   const token = crypto.randomUUID();
+  const tokenHash = hashOpaqueToken(token);
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       await db.insert(librarySessions).values({
-        token,
+        token: tokenHash,
         userId: user.id,
         expiresAt,
       });
@@ -359,27 +383,16 @@ async function createAndAttachSession(req: Request, res: Response, user: User): 
   return token;
 }
 
-function getClientIp(req: Request): string {
-  return req.get("x-forwarded-for")?.split(",")[0]?.trim() || req.ip || "unknown";
-}
-
-function getRequestOrigin(req: Request): string {
-  const forwardedProto = req.get("x-forwarded-proto")?.split(",")[0]?.trim();
-  const forwardedHost = req.get("x-forwarded-host")?.split(",")[0]?.trim();
-  const protocol = forwardedProto || req.protocol || "http";
-  const host = forwardedHost || req.get("host") || "localhost:5173";
-  return `${protocol}://${host}`;
-}
-
 const DEFAULT_FRONTEND_ORIGIN = "https://hu-fellowship-library-theta.vercel.app";
 
 function resolveAllowedFrontendOrigin(req: Request): string {
-  const rawFallback = getRequestOrigin(req);
-  const fallbackUrl = new URL(rawFallback);
+  const trustedReqOrigin = getTrustedRequestOrigin(req);
+  const trustedHost = new URL(trustedReqOrigin).hostname;
   const fallback =
-    fallbackUrl.hostname === "hu-fellowship-library-dhk3.vercel.app"
+    trustedHost === "hu-fellowship-library-dhk3.vercel.app" ||
+    trustedHost === "logoslibrary.vercel.app"
       ? process.env.APP_URL?.trim() || DEFAULT_FRONTEND_ORIGIN
-      : rawFallback;
+      : trustedReqOrigin;
 
   const queryOrigin = typeof req.query.origin === "string" ? req.query.origin.trim() : "";
   const candidate =
@@ -397,24 +410,9 @@ function resolveAllowedFrontendOrigin(req: Request): string {
 
   if (!candidate) return fallback;
   try {
-    const parsed = new URL(candidate);
-    if (parsed.origin === fallbackUrl.origin || parsed.origin === DEFAULT_FRONTEND_ORIGIN) {
-      return parsed.origin;
-    }
-    if (
-      parsed.protocol === "http:" &&
-      (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")
-    ) {
-      return parsed.origin;
-    }
-    const allowedFromEnv = [
-      process.env.APP_URL,
-      ...(process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(",") : []),
-    ]
-      .map((s) => s?.trim())
-      .filter(Boolean) as string[];
-    if (allowedFromEnv.some((origin) => origin === parsed.origin)) {
-      return parsed.origin;
+    const parsedOrigin = new URL(candidate).origin;
+    if (isAllowedOrigin(parsedOrigin)) {
+      return parsedOrigin;
     }
   } catch {
     return fallback;
@@ -426,7 +424,7 @@ function getGoogleOAuthConfig(req: Request) {
   const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || "";
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || "";
   const callbackUrl =
-    process.env.GOOGLE_CALLBACK_URL?.trim() || `${getRequestOrigin(req)}/api/auth/google/callback`;
+    process.env.GOOGLE_CALLBACK_URL?.trim() || `${getTrustedRequestOrigin(req)}/api/auth/google/callback`;
   return { clientId, clientSecret, callbackUrl };
 }
 
@@ -492,6 +490,32 @@ router.post("/auth/login", async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: "Enter a valid email and password." });
   const email = normalizeEmail(parsed.data.email);
   const password = parsed.data.password;
+
+  const clientIp = getClientIp(req);
+  const ipLimit = await checkDbRateLimit({
+    key: `login:ip:${clientIp}`,
+    maxAttempts: 40,
+    windowMs: 15 * 60 * 1000,
+  });
+  if (!ipLimit.allowed) {
+    return res.status(429).json({
+      error: `Too many sign-in attempts. Please wait ${ipLimit.retryAfterSeconds} seconds before trying again.`,
+      retryAfterSeconds: ipLimit.retryAfterSeconds,
+    });
+  }
+
+  const emailLimit = await checkDbRateLimit({
+    key: `login:email:${email}`,
+    maxAttempts: 10,
+    windowMs: 15 * 60 * 1000,
+  });
+  if (!emailLimit.allowed) {
+    return res.status(429).json({
+      error: `Too many failed sign-in attempts for this account. Please wait ${emailLimit.retryAfterSeconds} seconds or use Forgot password.`,
+      retryAfterSeconds: emailLimit.retryAfterSeconds,
+    });
+  }
+
   const [existing] = await db
     .select()
     .from(libraryUsers)
@@ -503,6 +527,9 @@ router.post("/auth/login", async (req, res) => {
   if (!valid) {
     return res.status(401).json({ error: "Invalid email or password." });
   }
+
+  // Clear per-email failure counter once password succeeds so normal users are never locked out
+  await db.delete(libraryRateLimits).where(eq(libraryRateLimits.key, `login:email:${email}`)).catch(() => undefined);
 
   if (needsRehash) {
     try {
@@ -566,7 +593,7 @@ router.get("/auth/google/start", handleGoogleOAuthStart);
 router.get("/auth/google", handleGoogleOAuthStart);
 
 router.get("/auth/google/callback", async (req, res) => {
-  const fallbackOrigin = getRequestOrigin(req);
+  const fallbackOrigin = resolveAllowedFrontendOrigin(req);
   const rawState = typeof req.query.state === "string" ? req.query.state : "";
   const rawCode = typeof req.query.code === "string" ? req.query.code : "";
   const oauthError = typeof req.query.error === "string" ? req.query.error : "";
@@ -676,6 +703,15 @@ router.get("/auth/google/callback", async (req, res) => {
 });
 
 router.post("/auth/google/exchange", async (req, res) => {
+  const ipLimit = await checkDbRateLimit({
+    key: `oauth_exch:ip:${getClientIp(req)}`,
+    maxAttempts: 30,
+    windowMs: 15 * 60 * 1000,
+  });
+  if (!ipLimit.allowed) {
+    return res.status(429).json({ error: "Too many sign-in attempts. Please try again shortly." });
+  }
+
   const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
   if (!code) {
     return res.status(400).json({ error: "Missing Google login exchange code." });
@@ -714,6 +750,15 @@ router.post("/auth/google/exchange", async (req, res) => {
 });
 
 router.get("/auth/google/register-ticket/:ticket", async (req, res) => {
+  const ipLimit = await checkDbRateLimit({
+    key: `oauth_tkt:ip:${getClientIp(req)}`,
+    maxAttempts: 40,
+    windowMs: 15 * 60 * 1000,
+  });
+  if (!ipLimit.allowed) {
+    return res.status(429).json({ error: "Too many verification checks. Please wait a moment." });
+  }
+
   const rawTicket = typeof req.params.ticket === "string" ? req.params.ticket.trim() : "";
   if (!rawTicket) {
     return res.status(400).json({ error: "Missing verification ticket." });
@@ -744,9 +789,20 @@ router.get("/auth/google/register-ticket/:ticket", async (req, res) => {
 });
 
 router.post("/auth/register", async (req, res) => {
+  const ipLimit = await checkDbRateLimit({
+    key: `reg:ip:${getClientIp(req)}`,
+    maxAttempts: 20,
+    windowMs: 15 * 60 * 1000,
+  });
+  if (!ipLimit.allowed) {
+    return res.status(429).json({ error: "Too many registration attempts. Please try again later." });
+  }
+
   const parsed = RegisterBody.safeParse(req.body);
   if (!parsed.success) {
-    const errorDetails = parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join(", ");
+    const errorDetails = parsed.error.issues
+      .map((i: { path: ReadonlyArray<PropertyKey>; message: string }) => `${i.path.join(".")}: ${i.message}`)
+      .join(", ");
     return res.status(400).json({ error: `Please complete all required fields. (${errorDetails})` });
   }
 
@@ -903,6 +959,15 @@ router.post("/auth/register", async (req, res) => {
 });
 
 router.post("/auth/google", async (req, res) => {
+  const ipLimit = await checkDbRateLimit({
+    key: `oauth_tok:ip:${getClientIp(req)}`,
+    maxAttempts: 30,
+    windowMs: 15 * 60 * 1000,
+  });
+  if (!ipLimit.allowed) {
+    return res.status(429).json({ error: "Too many Google authentication requests. Please try again shortly." });
+  }
+
   const credential = typeof req.body?.credential === "string" ? req.body.credential.trim() : "";
   if (!credential) {
     return res.status(400).json({ error: "Missing Google identity credential." });
@@ -1075,96 +1140,99 @@ router.post("/auth/verify-reset-otp", async (req, res) => {
     });
   }
 
-  const [otpRow] = await db
-    .select()
-    .from(libraryPasswordResetOtps)
-    .where(
-      and(
-        eq(libraryPasswordResetOtps.email, email),
-        isNull(libraryPasswordResetOtps.usedAt),
-        isNull(libraryPasswordResetOtps.verifiedAt),
-      ),
-    )
-    .orderBy(desc(libraryPasswordResetOtps.id))
-    .limit(1);
-
-  if (!otpRow) {
-    return res.status(400).json({ error: "Verification code is invalid or expired." });
-  }
-
   const nowDate = new Date();
-  if (otpRow.expiresAt.getTime() <= nowDate.getTime()) {
-    await db
-      .update(libraryPasswordResetOtps)
-      .set({ usedAt: nowDate })
-      .where(eq(libraryPasswordResetOtps.id, otpRow.id));
-    return res.status(400).json({
-      error: "This verification code has expired. Please request a new code.",
-    });
-  }
+  const outcome = await db.transaction(async (tx) => {
+    const [otpRow] = await tx
+      .select()
+      .from(libraryPasswordResetOtps)
+      .where(
+        and(
+          eq(libraryPasswordResetOtps.email, email),
+          isNull(libraryPasswordResetOtps.usedAt),
+          isNull(libraryPasswordResetOtps.verifiedAt),
+        ),
+      )
+      .orderBy(desc(libraryPasswordResetOtps.id))
+      .for("update")
+      .limit(1);
 
-  if (otpRow.attempts >= otpRow.maxAttempts) {
-    await db
-      .update(libraryPasswordResetOtps)
-      .set({ usedAt: nowDate })
-      .where(eq(libraryPasswordResetOtps.id, otpRow.id));
-    return res.status(429).json({
-      error: "Maximum verification attempts exceeded. Please request a new code.",
-    });
-  }
+    if (!otpRow) {
+      return { status: 400 as const, body: { error: "Verification code is invalid or expired." } };
+    }
 
-  const isMatch = verifyOtpHash(otpRow.userId, email, otpRow.codeSalt, code, otpRow.codeHash);
-  if (!isMatch) {
-    const nextAttempts = otpRow.attempts + 1;
-    const exhausted = nextAttempts >= otpRow.maxAttempts;
-    await db
+    if (otpRow.expiresAt.getTime() <= nowDate.getTime()) {
+      await tx
+        .update(libraryPasswordResetOtps)
+        .set({ usedAt: nowDate })
+        .where(eq(libraryPasswordResetOtps.id, otpRow.id));
+      return {
+        status: 400 as const,
+        body: { error: "This verification code has expired. Please request a new code." },
+      };
+    }
+
+    if (otpRow.attempts >= otpRow.maxAttempts) {
+      await tx
+        .update(libraryPasswordResetOtps)
+        .set({ usedAt: nowDate })
+        .where(eq(libraryPasswordResetOtps.id, otpRow.id));
+      return {
+        status: 429 as const,
+        body: { error: "Maximum verification attempts exceeded. Please request a new code." },
+      };
+    }
+
+    const isMatch = verifyOtpHash(otpRow.userId, email, otpRow.codeSalt, code, otpRow.codeHash);
+    if (!isMatch) {
+      const nextAttempts = otpRow.attempts + 1;
+      const exhausted = nextAttempts >= otpRow.maxAttempts;
+      await tx
+        .update(libraryPasswordResetOtps)
+        .set({
+          attempts: nextAttempts,
+          ...(exhausted ? { usedAt: nowDate } : {}),
+        })
+        .where(eq(libraryPasswordResetOtps.id, otpRow.id));
+
+      if (exhausted) {
+        return {
+          status: 429 as const,
+          body: { error: "Too many incorrect codes entered. Please request a new verification code." },
+        };
+      }
+      const remainingAttempts = otpRow.maxAttempts - nextAttempts;
+      return {
+        status: 400 as const,
+        body: {
+          error: `Invalid verification code. ${remainingAttempts} attempt${remainingAttempts === 1 ? "" : "s"} remaining.`,
+        },
+      };
+    }
+
+    const resetToken = crypto.randomBytes(32).toString("hex");
+    const resetTokenHash = hashResetToken(resetToken);
+    const resetTokenExpiresAt = new Date(nowDate.getTime() + RESET_TOKEN_EXPIRY_MS);
+
+    await tx
       .update(libraryPasswordResetOtps)
       .set({
-        attempts: nextAttempts,
-        ...(exhausted ? { usedAt: nowDate } : {}),
+        verifiedAt: nowDate,
+        resetTokenHash,
+        resetTokenExpiresAt,
       })
       .where(eq(libraryPasswordResetOtps.id, otpRow.id));
 
-    if (exhausted) {
-      return res.status(429).json({
-        error: "Too many incorrect codes entered. Please request a new verification code.",
-      });
-    }
-    const remainingAttempts = otpRow.maxAttempts - nextAttempts;
-    return res.status(400).json({
-      error: `Invalid verification code. ${remainingAttempts} attempt${remainingAttempts === 1 ? "" : "s"} remaining.`,
-    });
-  }
-
-  const resetToken = crypto.randomBytes(32).toString("hex");
-  const resetTokenHash = hashResetToken(resetToken);
-  const resetTokenExpiresAt = new Date(nowDate.getTime() + RESET_TOKEN_EXPIRY_MS);
-
-  const [verifiedRow] = await db
-    .update(libraryPasswordResetOtps)
-    .set({
-      verifiedAt: nowDate,
-      resetTokenHash,
-      resetTokenExpiresAt,
-    })
-    .where(
-      and(
-        eq(libraryPasswordResetOtps.id, otpRow.id),
-        isNull(libraryPasswordResetOtps.usedAt),
-        isNull(libraryPasswordResetOtps.verifiedAt),
-      ),
-    )
-    .returning({ id: libraryPasswordResetOtps.id });
-
-  if (!verifiedRow) {
-    return res.status(400).json({ error: "This verification code has already been used." });
-  }
-
-  return res.json({
-    verified: true,
-    resetToken,
-    message: "Verification code confirmed. You can now set a new password.",
+    return {
+      status: 200 as const,
+      body: {
+        verified: true,
+        resetToken,
+        message: "Verification code confirmed. You can now set a new password.",
+      },
+    };
   });
+
+  return res.status(outcome.status).json(outcome.body);
 });
 
 router.post("/auth/reset-password", async (req, res) => {
@@ -1242,6 +1310,17 @@ router.post("/auth/change-password", async (req, res) => {
   const user = requireUser(req, res);
   if (!user) return;
 
+  const limit = await checkDbRateLimit({
+    key: `chgpwd:user:${user.id}`,
+    maxAttempts: 10,
+    windowMs: 15 * 60 * 1000,
+  });
+  if (!limit.allowed) {
+    return res.status(429).json({
+      error: `Too many password change attempts. Please wait ${limit.retryAfterSeconds} seconds.`,
+    });
+  }
+
   const currentPassword =
     typeof req.body?.currentPassword === "string" ? req.body.currentPassword : "";
   const newPassword = typeof req.body?.newPassword === "string" ? req.body.newPassword : "";
@@ -1278,14 +1357,13 @@ router.post("/auth/change-password", async (req, res) => {
 
   // Revoke other active sessions if any, keeping current session intact
   const currentToken = extractSessionToken(req);
-  const allSessions = await db
-    .select({ token: librarySessions.token })
-    .from(librarySessions)
-    .where(eq(librarySessions.userId, user.id));
-  for (const s of allSessions) {
-    if (s.token !== currentToken) {
-      await db.delete(librarySessions).where(eq(librarySessions.token, s.token));
-    }
+  const currentSessionKey = (req as any).sessionRecordKey || (currentToken ? hashOpaqueToken(currentToken) : null);
+  if (currentSessionKey) {
+    await db
+      .delete(librarySessions)
+      .where(and(eq(librarySessions.userId, user.id), ne(librarySessions.token, currentSessionKey)));
+  } else {
+    await db.delete(librarySessions).where(eq(librarySessions.userId, user.id));
   }
 
   await sendPasswordChangedEmail({
@@ -1300,15 +1378,26 @@ router.post("/auth/change-password", async (req, res) => {
 router.post("/auth/logout", async (req, res) => {
   const token = extractSessionToken(req);
   if (token) {
+    const tokenHash = hashOpaqueToken(token);
     try {
-      await db.delete(librarySessions).where(eq(librarySessions.token, token));
-    } catch (err) {}
+      await db
+        .delete(librarySessions)
+        .where(or(eq(librarySessions.token, tokenHash), eq(librarySessions.token, token)));
+    } catch {}
   }
   res.clearCookie("hu_session", sessionCookieOptions(req));
   return res.status(204).send();
 });
 
 const LOCAL_UPLOADS_DIR = path.resolve(process.cwd(), "uploads");
+const LEGACY_LOCAL_ASSET_RE = /^\/?(?:api\/storage\/)?uploads\/file\/([a-zA-Z0-9_-]{4,80})\/([^/?#\\]+)$/;
+
+function isAllowedStoredAssetRef(ref?: string | null): boolean {
+  if (!ref) return true;
+  if (typeof ref !== "string" || ref.length > 500 || ref.includes("..")) return false;
+  if (isB2ObjectKey(ref)) return true;
+  return LEGACY_LOCAL_ASSET_RE.test(ref);
+}
 
 async function deleteStoredFile(fileRef?: string | null): Promise<void> {
   if (!fileRef) return;
@@ -1317,10 +1406,10 @@ async function deleteStoredFile(fileRef?: string | null): Promise<void> {
     return;
   }
   try {
-    const match = fileRef.match(/uploads\/file\/([^/]+)/);
+    const match = fileRef.match(LEGACY_LOCAL_ASSET_RE);
     if (match?.[1]) {
-      const fileDir = path.join(LOCAL_UPLOADS_DIR, match[1]);
-      if (fs.existsSync(fileDir)) {
+      const fileDir = path.resolve(LOCAL_UPLOADS_DIR, match[1]);
+      if (fileDir.startsWith(LOCAL_UPLOADS_DIR + path.sep) && fs.existsSync(fileDir)) {
         fs.rmSync(fileDir, { recursive: true, force: true });
       }
     }
@@ -1362,27 +1451,25 @@ async function serveStoredObject({
     return res.redirect(302, signed.url);
   }
 
-  if (/^https?:\/\//i.test(fileRef)) {
-    if (wantsJson) {
-      return res.json({ url: fileRef, expiresIn: null, objectKey: null, filename: fallbackFilename || "file" });
-    }
-    return res.redirect(302, fileRef);
-  }
-
-  const match = fileRef.match(/uploads\/file\/([^/]+)\/([^/?]+)/);
+  const match = fileRef.match(LEGACY_LOCAL_ASSET_RE);
   if (!match?.[1] || !match?.[2]) {
     return res.status(404).json({ error: "Stored file could not be resolved." });
   }
   const fileId = match[1].replace(/[^a-zA-Z0-9_-]/g, "");
-  const decoded = path.basename(decodeURIComponent(match[2]));
-  const targetPath = path.join(LOCAL_UPLOADS_DIR, fileId, decoded);
-  if (!fileId || !decoded || !fs.existsSync(targetPath)) {
+  const decodedRaw = safeDecodeURIComponent(match[2]);
+  if (!decodedRaw) {
+    return res.status(400).json({ error: "Invalid stored filename." });
+  }
+  const decoded = path.basename(decodedRaw);
+  const targetPath = path.resolve(LOCAL_UPLOADS_DIR, fileId, decoded);
+  if (!fileId || !decoded || !targetPath.startsWith(LOCAL_UPLOADS_DIR + path.sep) || !fs.existsSync(targetPath)) {
     return res.status(404).json({ error: "File not found." });
   }
   if (wantsJson) {
     const legacyUrl = `/api/storage/uploads/file/${fileId}/${encodeURIComponent(decoded)}${download ? "?download=1" : ""}`;
     return res.json({ url: legacyUrl, expiresIn: null, objectKey: null, filename: decoded });
   }
+  res.setHeader("X-Content-Type-Options", "nosniff");
   if (download) {
     return res.download(targetPath, decoded);
   }
@@ -1409,23 +1496,30 @@ async function ensureCategoryExists(rawName: string): Promise<string> {
 
 router.get("/books", async (req, res) => {
   const parsed = ListBooksQueryParams.safeParse(req.query);
-  const query = parsed.success ? parsed.data : { search: "", category: "", type: "all" as const };
+  const query = parsed.success ? parsed.data : { search: "", category: "", language: "", type: "all" as const };
   const search = (query.search ?? "").toLowerCase();
   const requestedCategory = (query.category ?? "").trim().toLocaleLowerCase();
+  const requestedLanguage = (query.language ?? "").trim().toLocaleLowerCase();
   const isAuthed = Boolean(currentUser(req));
   const rows = await db.select().from(libraryBooks);
   const filtered = rows.map((row) => publicBook(row, isAuthed)).filter((book) => {
-    const matchesSearch = !search || `${book.title} ${book.author} ${book.category}`.toLowerCase().includes(search);
+    const matchesSearch =
+      !search ||
+      `${book.title} ${book.author} ${book.category} ${book.language ?? ""}`.toLowerCase().includes(search);
     const matchesCategory = !requestedCategory || book.category.trim().toLocaleLowerCase() === requestedCategory;
+    const matchesLanguage =
+      !requestedLanguage || (book.language ?? "").trim().toLocaleLowerCase() === requestedLanguage;
     const matchesType = query.type === "all" || book.type === query.type;
-    return matchesSearch && matchesCategory && matchesType;
+    return matchesSearch && matchesCategory && matchesLanguage && matchesType;
   });
   return res.json(filtered);
 });
 
 router.get("/books/:id", async (req, res) => {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid book ID." });
   const isAuthed = Boolean(currentUser(req));
-  const book = await getBookById(Number(req.params.id));
+  const book = await getBookById(id);
   if (!book) return res.status(404).json({ error: "Book not found." });
   return res.json({ ...book, fileUrl: isAuthed ? book.fileUrl : null });
 });
@@ -1435,7 +1529,9 @@ router.get("/books/:id", async (req, res) => {
  * Serves book cover thumbnails via short-lived Backblaze B2 presigned URL (or legacy local fallback).
  */
 router.get("/books/:id/cover", async (req, res) => {
-  const book = await getBookById(Number(req.params.id));
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid book ID." });
+  const book = await getBookById(id);
   if (!book || !book.coverUrl) {
     return res.status(404).json({ error: "Book cover not found." });
   }
@@ -1460,7 +1556,9 @@ router.get("/books/:id/file", async (req, res) => {
   const user = requireUser(req, res);
   if (!user) return;
 
-  const book = await getBookById(Number(req.params.id));
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid book ID." });
+  const book = await getBookById(id);
   if (!book || !book.fileUrl) {
     return res.status(404).json({ error: "Book file not found." });
   }
@@ -1487,7 +1585,9 @@ router.get("/books/:id/download-url", async (req, res) => {
   const user = requireUser(req, res);
   if (!user) return;
 
-  const book = await getBookById(Number(req.params.id));
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid book ID." });
+  const book = await getBookById(id);
   if (!book || !book.fileUrl) {
     return res.status(404).json({ error: "Book file not found." });
   }
@@ -1515,13 +1615,25 @@ router.post("/books", async (req, res) => {
   if (rawCategory.length < 2 || rawCategory.length > 80) {
     return res.status(400).json({ error: "Enter a category name between 2 and 80 characters." });
   }
+  if (!isAllowedStoredAssetRef(parsed.data.coverUrl) || !isAllowedStoredAssetRef(parsed.data.fileUrl)) {
+    return res.status(400).json({ error: "Invalid stored file reference." });
+  }
+  if (parsed.data.total < 0 || parsed.data.total > 10000) {
+    return res.status(400).json({ error: "Total copies must be between 0 and 10,000." });
+  }
   const category = await ensureCategoryExists(rawCategory);
+  const rawLanguage = parsed.data.language?.trim() || "";
+  if (rawLanguage.length > 40) {
+    return res.status(400).json({ error: "Language name must be 40 characters or fewer." });
+  }
+  const language = rawLanguage || null;
   const fileUrl = parsed.data.type === "softcopy" ? (parsed.data.fileUrl ?? null) : null;
   const [row] = await db
     .insert(libraryBooks)
     .values({
       ...parsed.data,
       category,
+      language,
       isbn: parsed.data.isbn ?? null,
       publisher: parsed.data.publisher ?? null,
       year: parsed.data.year ?? null,
@@ -1537,7 +1649,8 @@ router.post("/books", async (req, res) => {
 
 router.put("/books/:id", async (req, res) => {
   if (!requireAdmin(req, res)) return;
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid book ID." });
   const existing = await getBookById(id);
   if (!existing) return res.status(404).json({ error: "Book not found." });
   const parsed = CreateBookBody.safeParse(req.body);
@@ -1546,9 +1659,20 @@ router.put("/books/:id", async (req, res) => {
   if (rawCategory.length < 2 || rawCategory.length > 80) {
     return res.status(400).json({ error: "Enter a category name between 2 and 80 characters." });
   }
+  if (!isAllowedStoredAssetRef(parsed.data.coverUrl) || !isAllowedStoredAssetRef(parsed.data.fileUrl)) {
+    return res.status(400).json({ error: "Invalid stored file reference." });
+  }
+  if (parsed.data.total < 0 || parsed.data.total > 10000) {
+    return res.status(400).json({ error: "Total copies must be between 0 and 10,000." });
+  }
   const category = await ensureCategoryExists(rawCategory);
+  const rawLanguage = parsed.data.language?.trim() || "";
+  if (rawLanguage.length > 40) {
+    return res.status(400).json({ error: "Language name must be 40 characters or fewer." });
+  }
+  const language = rawLanguage || null;
   const available = typeof req.body?.available === "number"
-    ? Math.max(0, Math.min(parsed.data.total, req.body.available))
+    ? Math.max(0, Math.min(parsed.data.total, Math.floor(req.body.available)))
     : Math.min(existing.available, parsed.data.total);
   const nextCoverUrl = parsed.data.coverUrl ?? null;
   const nextFileUrl = parsed.data.type === "softcopy" ? (parsed.data.fileUrl ?? null) : null;
@@ -1558,6 +1682,7 @@ router.put("/books/:id", async (req, res) => {
     .set({
       ...parsed.data,
       category,
+      language,
       isbn: parsed.data.isbn ?? null,
       publisher: parsed.data.publisher ?? null,
       year: parsed.data.year ?? null,
@@ -1576,21 +1701,20 @@ router.put("/books/:id", async (req, res) => {
     await deleteStoredFile(existing.fileUrl);
   }
 
-  runtimeAvailability.set(row.id, available);
   return res.json(publicBook(row));
 });
 
 router.put("/books/:id/availability", async (req, res) => {
   if (!requireAdmin(req, res)) return;
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid book ID." });
   const existing = await getBookById(id);
   if (!existing) return res.status(404).json({ error: "Book not found." });
   const rawAvail = req.body?.available;
-  if (typeof rawAvail !== "number" || isNaN(rawAvail)) {
+  if (typeof rawAvail !== "number" || !Number.isFinite(rawAvail)) {
     return res.status(400).json({ error: "Available copies must be a valid number." });
   }
   const newAvailable = Math.max(0, Math.min(existing.total, Math.floor(rawAvail)));
-  runtimeAvailability.set(existing.id, newAvailable);
   const [row] = await db
     .update(libraryBooks)
     .set({ available: newAvailable })
@@ -1601,7 +1725,8 @@ router.put("/books/:id/availability", async (req, res) => {
 
 router.delete("/books/:id", async (req, res) => {
   if (!requireAdmin(req, res)) return;
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid book ID." });
   const [book] = await db
     .select()
     .from(libraryBooks)
@@ -1618,7 +1743,6 @@ router.delete("/books/:id", async (req, res) => {
     .delete(libraryBooks)
     .where(eq(libraryBooks.id, id));
 
-  runtimeAvailability.delete(id);
   return res.status(204).send();
 });
 
@@ -1715,144 +1839,204 @@ router.post("/borrowing-requests", async (req, res) => {
   const user = requireUser(req, res);
   if (!user) return;
   const parsed = CreateBorrowingRequestBody.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: "Select a book to borrow." });
-  const book = await getBookById(parsed.data.bookId);
-  if (!book) return res.status(404).json({ error: "Book not found." });
-  const available = runtimeAvailability.get(book.id) ?? book.available;
-  if (book.type !== "hardcopy" || available < 1) return res.status(409).json({ error: "This book is not currently available." });
-  
-  const newAvailable = Math.max(0, available - 1);
-  book.available = newAvailable;
-  runtimeAvailability.set(book.id, newAvailable);
-  await db.update(libraryBooks).set({ available: newAvailable }).where(eq(libraryBooks.id, book.id));
+  if (!parsed.success || !parsePositiveIntId(parsed.data.bookId)) {
+    return res.status(400).json({ error: "Select a book to borrow." });
+  }
 
-  const [created] = await db.insert(libraryBorrowingRequests).values({
-    bookId: book.id,
-    memberId: user.id,
-    memberName: user.name,
-    memberEmail: user.email,
-    status: "pending",
-    rejectionReason: null,
-  }).returning();
+  const outcome = await db.transaction(async (tx) => {
+    const [bookRow] = await tx
+      .select()
+      .from(libraryBooks)
+      .where(eq(libraryBooks.id, parsed.data.bookId))
+      .limit(1);
 
-  const request = {
-    id: created.id,
-    book,
-    member: user,
-    status: "pending" as const,
-    requestedAt: created.requestedAt ? new Date(created.requestedAt).toISOString() : now(),
-    rejectionReason: null,
-  };
-  return res.status(201).json(request);
+    if (!bookRow) {
+      return { status: 404 as const, body: { error: "Book not found." } };
+    }
+    if (bookRow.type !== "hardcopy") {
+      return { status: 409 as const, body: { error: "This book is not currently available." } };
+    }
+
+    const [updatedBook] = await tx
+      .update(libraryBooks)
+      .set({ available: sql`${libraryBooks.available} - 1` })
+      .where(and(eq(libraryBooks.id, bookRow.id), gt(libraryBooks.available, 0)))
+      .returning();
+
+    if (!updatedBook) {
+      return { status: 409 as const, body: { error: "This book is not currently available." } };
+    }
+
+    const [created] = await tx
+      .insert(libraryBorrowingRequests)
+      .values({
+        bookId: updatedBook.id,
+        memberId: user.id,
+        memberName: user.name,
+        memberEmail: user.email,
+        status: "pending",
+        rejectionReason: null,
+      })
+      .returning();
+
+    return {
+      status: 201 as const,
+      body: {
+        id: created.id,
+        book: publicBook(updatedBook),
+        member: publicUser(user),
+        status: "pending" as const,
+        requestedAt: created.requestedAt ? new Date(created.requestedAt).toISOString() : now(),
+        rejectionReason: null,
+      },
+    };
+  });
+
+  return res.status(outcome.status).json(outcome.body);
 });
 
 router.put("/borrowing-requests/:id/approve", async (req, res) => {
   if (!requireAdmin(req, res)) return;
-  const id = Number(req.params.id);
-  const [requestRow] = await db.select().from(libraryBorrowingRequests).where(eq(libraryBorrowingRequests.id, id)).limit(1);
-  if (!requestRow) return res.status(404).json({ error: "Borrowing request not found." });
-  if (requestRow.status !== "pending") return res.status(409).json({ error: "This request has already been processed." });
-  
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid request ID." });
+
   const rawDays = req.body?.days;
   const days = (typeof rawDays === "number" && rawDays > 0)
     ? Math.min(365, Math.floor(rawDays))
     : (Number(rawDays) > 0 ? Math.min(365, Math.floor(Number(rawDays))) : 14);
 
-  await db.update(libraryBorrowingRequests).set({ status: "approved" }).where(eq(libraryBorrowingRequests.id, id));
+  const outcome = await db.transaction(async (tx) => {
+    const [requestRow] = await tx
+      .update(libraryBorrowingRequests)
+      .set({ status: "approved" })
+      .where(and(eq(libraryBorrowingRequests.id, id), eq(libraryBorrowingRequests.status, "pending")))
+      .returning();
 
-  const due = new Date();
-  due.setDate(due.getDate() + days);
-  const dueDateStr = due.toISOString().slice(0, 10);
+    if (!requestRow) {
+      const [exists] = await tx
+        .select({ id: libraryBorrowingRequests.id })
+        .from(libraryBorrowingRequests)
+        .where(eq(libraryBorrowingRequests.id, id))
+        .limit(1);
+      return exists
+        ? { status: 409 as const, body: { error: "This request has already been processed." } }
+        : { status: 404 as const, body: { error: "Borrowing request not found." } };
+    }
 
-  const [borrowingRow] = await db.insert(libraryBorrowings).values({
-    bookId: requestRow.bookId,
-    memberId: requestRow.memberId,
-    memberName: requestRow.memberName,
-    memberEmail: requestRow.memberEmail,
-    dueDate: dueDateStr,
-    loanDays: days,
-    status: "borrowed",
-    borrowedAt: new Date(),
-    returnedAt: null,
-  }).returning();
+    const due = new Date();
+    due.setDate(due.getDate() + days);
+    const dueDateStr = due.toISOString().slice(0, 10);
 
-  const book = await getBookById(requestRow.bookId);
+    const [borrowingRow] = await tx
+      .insert(libraryBorrowings)
+      .values({
+        bookId: requestRow.bookId,
+        memberId: requestRow.memberId,
+        memberName: requestRow.memberName,
+        memberEmail: requestRow.memberEmail,
+        dueDate: dueDateStr,
+        loanDays: days,
+        status: "borrowed",
+        borrowedAt: new Date(),
+        returnedAt: null,
+      })
+      .returning();
 
-  return res.json({
-    id: requestRow.id,
-    book: book || { id: requestRow.bookId, title: "Book #" + requestRow.bookId },
-    member: { id: requestRow.memberId, name: requestRow.memberName, email: requestRow.memberEmail },
-    status: "approved",
-    loanDays: days,
-    dueDate: dueDateStr,
-    borrowingId: borrowingRow.id,
+    const [bookRow] = await tx
+      .select()
+      .from(libraryBooks)
+      .where(eq(libraryBooks.id, requestRow.bookId))
+      .limit(1);
+
+    return {
+      status: 200 as const,
+      body: {
+        id: requestRow.id,
+        book: bookRow ? publicBook(bookRow) : { id: requestRow.bookId, title: "Book #" + requestRow.bookId },
+        member: { id: requestRow.memberId, name: requestRow.memberName, email: requestRow.memberEmail },
+        status: "approved",
+        loanDays: days,
+        dueDate: dueDateStr,
+        borrowingId: borrowingRow.id,
+      },
+    };
   });
+
+  return res.status(outcome.status).json(outcome.body);
 });
 
-router.delete("/borrowing-requests/:id", async (req, res) => {
+async function cancelOrDeleteBorrowingRequest(req: Request, res: Response, asJson: boolean) {
   const user = requireUser(req, res);
   if (!user) return;
-  const id = Number(req.params.id);
-  const [requestRow] = await db.select().from(libraryBorrowingRequests).where(eq(libraryBorrowingRequests.id, id)).limit(1);
-  if (!requestRow) return res.status(404).json({ error: "Borrowing request not found." });
-  if (user.role !== "admin" && requestRow.memberId !== user.id) {
-    return res.status(403).json({ error: "You cannot cancel another member's request." });
-  }
-  if (requestRow.status === "pending") {
-    const book = await getBookById(requestRow.bookId);
-    if (book) {
-      const currentAvail = runtimeAvailability.get(book.id) ?? book.available;
-      const newAvail = Math.min(book.total, currentAvail + 1);
-      runtimeAvailability.set(book.id, newAvail);
-      await db.update(libraryBooks).set({ available: newAvail }).where(eq(libraryBooks.id, book.id));
-    }
-  }
-  await db.delete(libraryBorrowingRequests).where(eq(libraryBorrowingRequests.id, id));
-  return res.status(204).send();
-});
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid request ID." });
 
-router.put("/borrowing-requests/:id/cancel", async (req, res) => {
-  const user = requireUser(req, res);
-  if (!user) return;
-  const id = Number(req.params.id);
-  const [requestRow] = await db.select().from(libraryBorrowingRequests).where(eq(libraryBorrowingRequests.id, id)).limit(1);
-  if (!requestRow) return res.status(404).json({ error: "Borrowing request not found." });
-  if (user.role !== "admin" && requestRow.memberId !== user.id) {
-    return res.status(403).json({ error: "You cannot cancel another member's request." });
-  }
-  if (requestRow.status === "pending") {
-    const book = await getBookById(requestRow.bookId);
-    if (book) {
-      const currentAvail = runtimeAvailability.get(book.id) ?? book.available;
-      const newAvail = Math.min(book.total, currentAvail + 1);
-      runtimeAvailability.set(book.id, newAvail);
-      await db.update(libraryBooks).set({ available: newAvail }).where(eq(libraryBooks.id, book.id));
+  const outcome = await db.transaction(async (tx) => {
+    const [requestRow] = await tx
+      .select()
+      .from(libraryBorrowingRequests)
+      .where(eq(libraryBorrowingRequests.id, id))
+      .for("update")
+      .limit(1);
+
+    if (!requestRow) return { status: 404 as const, body: { error: "Borrowing request not found." } };
+    if (user.role !== "admin" && requestRow.memberId !== user.id) {
+      return { status: 403 as const, body: { error: "You cannot cancel another member's request." } };
     }
-  }
-  await db.delete(libraryBorrowingRequests).where(eq(libraryBorrowingRequests.id, id));
-  return res.status(200).json({ message: "Borrowing request cancelled successfully." });
-});
+
+    if (requestRow.status === "pending") {
+      await tx
+        .update(libraryBooks)
+        .set({ available: sql`LEAST(${libraryBooks.total}, ${libraryBooks.available} + 1)` })
+        .where(eq(libraryBooks.id, requestRow.bookId));
+    }
+
+    await tx.delete(libraryBorrowingRequests).where(eq(libraryBorrowingRequests.id, id));
+    return { status: (asJson ? 200 : 204) as 200 | 204, body: asJson ? { message: "Borrowing request cancelled successfully." } : null };
+  });
+
+  if (outcome.status === 204) return res.status(204).send();
+  return res.status(outcome.status).json(outcome.body);
+}
+
+router.delete("/borrowing-requests/:id", async (req, res) => cancelOrDeleteBorrowingRequest(req, res, false));
+router.put("/borrowing-requests/:id/cancel", async (req, res) => cancelOrDeleteBorrowingRequest(req, res, true));
 
 router.put("/borrowing-requests/:id/reject", async (req, res) => {
   if (!requireAdmin(req, res)) return;
-  const id = Number(req.params.id);
-  const [requestRow] = await db.select().from(libraryBorrowingRequests).where(eq(libraryBorrowingRequests.id, id)).limit(1);
-  if (!requestRow) return res.status(404).json({ error: "Borrowing request not found." });
-  if (requestRow.status !== "pending") return res.status(409).json({ error: "This request has already been processed." });
-  
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid request ID." });
+
   const parsed = RejectBorrowingRequestBody.safeParse(req.body ?? {});
   const reason = parsed.success ? (parsed.data.reason ?? null) : null;
-  await db.update(libraryBorrowingRequests).set({ status: "rejected", rejectionReason: reason }).where(eq(libraryBorrowingRequests.id, id));
 
-  const book = await getBookById(requestRow.bookId);
-  if (book) {
-    const currentAvail = runtimeAvailability.get(book.id) ?? book.available;
-    const newAvail = Math.min(book.total, currentAvail + 1);
-    runtimeAvailability.set(book.id, newAvail);
-    await db.update(libraryBooks).set({ available: newAvail }).where(eq(libraryBooks.id, book.id));
-  }
+  const outcome = await db.transaction(async (tx) => {
+    const [requestRow] = await tx
+      .update(libraryBorrowingRequests)
+      .set({ status: "rejected", rejectionReason: reason })
+      .where(and(eq(libraryBorrowingRequests.id, id), eq(libraryBorrowingRequests.status, "pending")))
+      .returning();
 
-  return res.json({ id, status: "rejected", rejectionReason: reason });
+    if (!requestRow) {
+      const [exists] = await tx
+        .select({ id: libraryBorrowingRequests.id })
+        .from(libraryBorrowingRequests)
+        .where(eq(libraryBorrowingRequests.id, id))
+        .limit(1);
+      return exists
+        ? { status: 409 as const, body: { error: "This request has already been processed." } }
+        : { status: 404 as const, body: { error: "Borrowing request not found." } };
+    }
+
+    await tx
+      .update(libraryBooks)
+      .set({ available: sql`LEAST(${libraryBooks.total}, ${libraryBooks.available} + 1)` })
+      .where(eq(libraryBooks.id, requestRow.bookId));
+
+    return { status: 200 as const, body: { id, status: "rejected", rejectionReason: reason } };
+  });
+
+  return res.status(outcome.status).json(outcome.body);
 });
 
 router.get("/borrowings", async (req, res) => {
@@ -1882,53 +2066,84 @@ router.get("/borrowings", async (req, res) => {
 router.put("/borrowings/:id/return", async (req, res) => {
   const user = requireUser(req, res);
   if (!user) return;
-  const id = Number(req.params.id);
-  const [borrowing] = await db.select().from(libraryBorrowings).where(eq(libraryBorrowings.id, id)).limit(1);
-  if (!borrowing) return res.status(404).json({ error: "Borrowing record not found." });
-  if (user.role !== "admin" && borrowing.memberId !== user.id) {
-    return res.status(403).json({ error: "Unauthorized." });
-  }
-  if (borrowing.status === "returned") {
-    return res.status(400).json({ error: "This book has already been returned." });
-  }
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid borrowing ID." });
 
-  if (user.role === "admin") {
-    const returnDate = new Date();
-    await db.update(libraryBorrowings).set({ status: "returned", returnedAt: returnDate }).where(eq(libraryBorrowings.id, id));
-    const book = await getBookById(borrowing.bookId);
-    if (book) {
-      const currentAvail = runtimeAvailability.get(book.id) ?? book.available;
-      const newAvail = Math.min(book.total, currentAvail + 1);
-      runtimeAvailability.set(book.id, newAvail);
-      await db.update(libraryBooks).set({ available: newAvail }).where(eq(libraryBooks.id, book.id));
+  const outcome = await db.transaction(async (tx) => {
+    const [borrowing] = await tx
+      .select()
+      .from(libraryBorrowings)
+      .where(eq(libraryBorrowings.id, id))
+      .for("update")
+      .limit(1);
+
+    if (!borrowing) return { status: 404 as const, body: { error: "Borrowing record not found." } };
+    if (user.role !== "admin" && borrowing.memberId !== user.id) {
+      return { status: 403 as const, body: { error: "Unauthorized." } };
     }
-    return res.json({ message: "Book return confirmed and availability updated.", status: "returned", returnedAt: returnDate.toISOString() });
-  } else {
-    // Member initiates return:
-    await db.update(libraryBorrowings).set({ status: "return_pending" }).where(eq(libraryBorrowings.id, id));
-    return res.json({ message: "Return requested. Waiting for steward confirmation.", status: "return_pending" });
-  }
+    if (borrowing.status === "returned") {
+      return { status: 400 as const, body: { error: "This book has already been returned." } };
+    }
+
+    if (user.role === "admin") {
+      const returnDate = new Date();
+      await tx.update(libraryBorrowings).set({ status: "returned", returnedAt: returnDate }).where(eq(libraryBorrowings.id, id));
+      await tx
+        .update(libraryBooks)
+        .set({ available: sql`LEAST(${libraryBooks.total}, ${libraryBooks.available} + 1)` })
+        .where(eq(libraryBooks.id, borrowing.bookId));
+      return {
+        status: 200 as const,
+        body: { message: "Book return confirmed and availability updated.", status: "returned", returnedAt: returnDate.toISOString() },
+      };
+    }
+
+    await tx.update(libraryBorrowings).set({ status: "return_pending" }).where(eq(libraryBorrowings.id, id));
+    return {
+      status: 200 as const,
+      body: { message: "Return requested. Waiting for steward confirmation.", status: "return_pending" },
+    };
+  });
+
+  return res.status(outcome.status).json(outcome.body);
 });
 
 router.put("/borrowings/:id/confirm-return", async (req, res) => {
   if (!requireAdmin(req, res)) return;
-  const id = Number(req.params.id);
-  const [borrowing] = await db.select().from(libraryBorrowings).where(eq(libraryBorrowings.id, id)).limit(1);
-  if (!borrowing) return res.status(404).json({ error: "Borrowing record not found." });
-  if (borrowing.status === "returned") {
-    return res.status(400).json({ error: "This book has already been returned." });
-  }
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid borrowing ID." });
 
-  const returnDate = new Date();
-  await db.update(libraryBorrowings).set({ status: "returned", returnedAt: returnDate }).where(eq(libraryBorrowings.id, id));
-  const book = await getBookById(borrowing.bookId);
-  if (book) {
-    const currentAvail = runtimeAvailability.get(book.id) ?? book.available;
-    const newAvail = Math.min(book.total, currentAvail + 1);
-    runtimeAvailability.set(book.id, newAvail);
-    await db.update(libraryBooks).set({ available: newAvail }).where(eq(libraryBooks.id, book.id));
-  }
-  return res.json({ message: "Book return confirmed and availability updated.", status: "returned", returnedAt: returnDate.toISOString() });
+  const outcome = await db.transaction(async (tx) => {
+    const returnDate = new Date();
+    const [borrowing] = await tx
+      .update(libraryBorrowings)
+      .set({ status: "returned", returnedAt: returnDate })
+      .where(and(eq(libraryBorrowings.id, id), ne(libraryBorrowings.status, "returned")))
+      .returning();
+
+    if (!borrowing) {
+      const [exists] = await tx
+        .select({ id: libraryBorrowings.id })
+        .from(libraryBorrowings)
+        .where(eq(libraryBorrowings.id, id))
+        .limit(1);
+      return exists
+        ? { status: 400 as const, body: { error: "This book has already been returned." } }
+        : { status: 404 as const, body: { error: "Borrowing record not found." } };
+    }
+
+    await tx
+      .update(libraryBooks)
+      .set({ available: sql`LEAST(${libraryBooks.total}, ${libraryBooks.available} + 1)` })
+      .where(eq(libraryBooks.id, borrowing.bookId));
+
+    return {
+      status: 200 as const,
+      body: { message: "Book return confirmed and availability updated.", status: "returned", returnedAt: returnDate.toISOString() },
+    };
+  });
+
+  return res.status(outcome.status).json(outcome.body);
 });
 
 router.get("/study-notes", async (req, res) => {
@@ -1951,8 +2166,8 @@ async function loadAuthorizedStudyNote(req: Request, res: Response) {
   const user = requireUser(req, res);
   if (!user) return undefined;
 
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id) || id <= 0) {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
     res.status(400).json({ error: "Invalid study note ID." });
     return undefined;
   }
@@ -2029,6 +2244,9 @@ router.post("/study-notes", async (req, res) => {
   if (user.role !== "admin" && parsed.data.type === "summer") {
     return res.status(403).json({ error: "Only administrators can publish summer study notes. Members can upload personal study notes." });
   }
+  if (!isAllowedStoredAssetRef(parsed.data.fileUrl)) {
+    return res.status(400).json({ error: "Invalid study note file reference." });
+  }
 
   const noteType = user.role === "admin" ? parsed.data.type : "personal";
 
@@ -2049,10 +2267,12 @@ router.post("/study-notes", async (req, res) => {
 
 router.put("/study-notes/:id/approve", async (req, res) => {
   if (!requireAdmin(req, res)) return;
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid study note ID." });
   const [note] = await db
     .update(libraryStudyNotes)
     .set({ status: "approved" })
-    .where(eq(libraryStudyNotes.id, Number(req.params.id)))
+    .where(eq(libraryStudyNotes.id, id))
     .returning();
   if (!note) return res.status(404).json({ error: "Study note not found." });
   return res.json(publicStudyNote(note));
@@ -2060,7 +2280,8 @@ router.put("/study-notes/:id/approve", async (req, res) => {
 
 router.put("/study-notes/:id/reject", async (req, res) => {
   if (!requireAdmin(req, res)) return;
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid study note ID." });
   const [existing] = await db
     .select()
     .from(libraryStudyNotes)
@@ -2082,7 +2303,8 @@ router.put("/study-notes/:id/reject", async (req, res) => {
 
 const handleDeleteStudyNote = async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid study note ID." });
   const [existing] = await db
     .select()
     .from(libraryStudyNotes)
@@ -2142,9 +2364,29 @@ router.post("/questions", async (req, res) => {
   const user = requireUser(req, res);
   if (!user) return;
 
+  const limit = await checkDbRateLimit({
+    key: `question:user:${user.id}`,
+    maxAttempts: 15,
+    windowMs: 15 * 60 * 1000,
+  });
+  if (!limit.allowed) {
+    return res.status(429).json({
+      error: `Too many questions submitted recently. Please wait ${limit.retryAfterSeconds} seconds.`,
+    });
+  }
+
   const { question, details, category } = req.body ?? {};
-  if (!question || typeof question !== "string" || question.trim().length < 5) {
-    return res.status(400).json({ error: "Please enter a question with at least 5 characters." });
+  const cleanQuestion = typeof question === "string" ? question.trim() : "";
+  const cleanDetails = typeof details === "string" ? details.trim() : "";
+  const cleanCategory = typeof category === "string" && category.trim() ? category.trim() : "Bible Study";
+  if (cleanQuestion.length < 5 || cleanQuestion.length > 500) {
+    return res.status(400).json({ error: "Please enter a question between 5 and 500 characters." });
+  }
+  if (cleanDetails.length > 2000) {
+    return res.status(400).json({ error: "Details must be 2000 characters or fewer." });
+  }
+  if (cleanCategory.length < 2 || cleanCategory.length > 80) {
+    return res.status(400).json({ error: "Category name must be between 2 and 80 characters." });
   }
 
   const [created] = await db
@@ -2153,9 +2395,9 @@ router.post("/questions", async (req, res) => {
       memberId: user.id,
       memberName: user.name,
       memberEmail: user.email,
-      category: typeof category === "string" && category.trim() ? category.trim() : "Bible Study",
-      question: question.trim(),
-      details: typeof details === "string" && details.trim() ? details.trim() : null,
+      category: cleanCategory,
+      question: cleanQuestion,
+      details: cleanDetails || null,
       status: "pending",
     })
     .returning();
@@ -2179,16 +2421,18 @@ router.put("/questions/:id/reply", async (req, res) => {
   const user = requireAdmin(req, res);
   if (!user) return;
 
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid question ID." });
   const { answer } = req.body ?? {};
-  if (!answer || typeof answer !== "string" || answer.trim().length < 2) {
-    return res.status(400).json({ error: "Please write a helpful answer before submitting." });
+  const cleanAnswer = typeof answer === "string" ? answer.trim() : "";
+  if (cleanAnswer.length < 2 || cleanAnswer.length > 5000) {
+    return res.status(400).json({ error: "Please write an answer between 2 and 5000 characters." });
   }
 
   const [updated] = await db
     .update(libraryQuestions)
     .set({
-      answer: answer.trim(),
+      answer: cleanAnswer,
       answeredBy: user.name,
       status: "answered",
       answeredAt: new Date(),
@@ -2217,7 +2461,8 @@ router.delete("/questions/:id", async (req, res) => {
   const user = requireUser(req, res);
   if (!user) return;
 
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid question ID." });
   const [existing] = await db.select().from(libraryQuestions).where(eq(libraryQuestions.id, id)).limit(1);
   if (!existing) return res.status(404).json({ error: "Question not found." });
 

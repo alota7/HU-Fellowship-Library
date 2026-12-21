@@ -133,6 +133,7 @@ export const libraryBooks = pgTable("library_books", {
   author: text("author").notNull(),
   type: text("type").$type<"hardcopy" | "softcopy">().notNull(),
   category: text("category").notNull(),
+  language: text("language"),
   description: text("description").notNull(),
   isbn: text("isbn"),
   publisher: text("publisher"),
