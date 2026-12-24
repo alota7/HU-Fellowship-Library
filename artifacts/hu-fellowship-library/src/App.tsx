@@ -938,34 +938,36 @@ function PublicNav() {
   );
 }
 
+/** Selects up to `limit` unique books, prioritizing featured entries first. */
+function selectFeaturedBooks(books: Book[], limit = 5): Book[] {
+  if (!books.length || limit <= 0) return [];
+  const selected: Book[] = [];
+  const seenIds = new Set<number>();
+
+  for (const b of books) {
+    if (b.featured && !seenIds.has(b.id)) {
+      seenIds.add(b.id);
+      selected.push(b);
+      if (selected.length >= limit) return selected;
+    }
+  }
+  for (const b of books) {
+    if (!seenIds.has(b.id)) {
+      seenIds.add(b.id);
+      selected.push(b);
+      if (selected.length >= limit) break;
+    }
+  }
+  return selected;
+}
+
 function Home() {
   const isRedirecting = useRedirectAuthenticated();
   const booksQuery = useListBooks();
   const categoriesQuery = useListCategories();
   const books = Array.isArray(booksQuery.data) ? booksQuery.data : [];
 
-  const popularBooks = useMemo(() => {
-    if (!books.length) return [];
-    const selected: Book[] = [];
-    const seenIds = new Set<number>();
-
-    // 1. First add books marked as featured
-    for (const b of books.filter(b => b.featured)) {
-      if (!seenIds.has(b.id)) {
-        seenIds.add(b.id);
-        selected.push(b);
-      }
-    }
-    // 2. Add more books to ensure at least 4-6 diverse books appear
-    for (const b of books) {
-      if (!seenIds.has(b.id)) {
-        seenIds.add(b.id);
-        selected.push(b);
-      }
-      if (selected.length >= 6) break;
-    }
-    return selected;
-  }, [books]);
+  const popularBooks = useMemo(() => selectFeaturedBooks(books, 5), [books]);
 
   if (isRedirecting) {
     return null;
@@ -1032,27 +1034,27 @@ function Home() {
           </div>
         </section>
 
-        <section id="featured" className="border-y border-border bg-card/40 dark:bg-[#0d0e11] px-4 py-12 sm:px-6 sm:py-20 lg:px-10">
+        <section id="featured" className="border-y border-border bg-card/40 dark:bg-[#0d0e11] px-4 py-8 sm:px-6 sm:py-12 lg:px-10">
           <div className="mx-auto max-w-7xl">
-            <div className="mb-6 sm:mb-8 flex flex-wrap items-end justify-between gap-4">
+            <div className="mb-4 sm:mb-6 flex flex-wrap items-end justify-between gap-4">
               <div>
                 <div className="text-xs font-bold uppercase tracking-[.2em] text-muted-foreground">From the shelves</div>
-                <h2 className="mt-1 font-serif text-xl sm:text-2xl font-bold text-foreground">Popular books</h2>
+                <h2 className="mt-1 font-serif text-lg sm:text-xl font-bold text-foreground">Popular books</h2>
               </div>
               <Link href="/login" data-testid="link-browse-all" className="text-xs sm:text-sm font-semibold text-foreground hover:underline transition flex items-center gap-1">
                 Browse the whole library <ArrowUpRight size={15} className="ml-1 inline" />
               </Link>
             </div>
             {booksQuery.isLoading ? (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2 sm:gap-3.5 md:gap-4">
-                {[1, 2, 3, 4, 5, 6].map(i => <Skeleton key={i} className="h-48 sm:h-72 rounded-2xl bg-neutral-900/10 dark:bg-neutral-900" />)}
+              <div className="grid max-w-4xl grid-cols-2 min-[380px]:grid-cols-3 sm:grid-cols-5 gap-2 sm:gap-2.5">
+                {[1, 2, 3, 4, 5].map(i => <Skeleton key={i} className="aspect-[2/3] w-full rounded-xl bg-neutral-900/10 dark:bg-neutral-900" />)}
               </div>
             ) : popularBooks.length ? (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2 sm:gap-3.5 md:gap-4">
+              <div className="grid max-w-4xl grid-cols-2 min-[380px]:grid-cols-3 sm:grid-cols-5 gap-2 sm:gap-2.5">
                 {popularBooks.map(book => <ModernBookCard key={book.id} book={book} publicCard />)}
               </div>
             ) : (
-              <div className="mt-10"><EmptyState icon={BookOpen} title="The shelves are being prepared" detail="Featured resources will appear here as the collection grows." /></div>
+              <div className="mt-6"><EmptyState icon={BookOpen} title="The shelves are being prepared" detail="Featured resources will appear here as the collection grows." /></div>
             )}
           </div>
         </section>
@@ -2762,24 +2764,7 @@ function MemberDashboard({ preview = false }: { preview?: boolean }) {
   const data = preview ? previewMemberSummary : summary.data;
 
   const allBooks: Book[] = preview ? previewBooks : (Array.isArray(books.data) ? books.data : []);
-  const popularBooks: Book[] = [];
-  const seenIds = new Set<number>();
-
-  for (const b of allBooks.filter(b => b.featured)) {
-    if (!seenIds.has(b.id)) {
-      seenIds.add(b.id);
-      popularBooks.push(b);
-    }
-  }
-  for (const b of allBooks) {
-    if (!seenIds.has(b.id)) {
-      seenIds.add(b.id);
-      popularBooks.push(b);
-    }
-    if (popularBooks.length >= 6) break;
-  }
-
-  const latest = popularBooks.slice(0, 6);
+  const latest = selectFeaturedBooks(allBooks, 5);
   const action = preview
     ? <Button disabled variant="soft" data-testid="button-preview-browse"><ChevronRight size={16} />Preview only</Button>
     : <Link href="/member/books" data-testid="link-dashboard-browse" className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-bold text-primary-foreground">{t('browse', lang)} <ChevronRight size={16} /></Link>;
@@ -2803,52 +2788,52 @@ function MemberDashboard({ preview = false }: { preview?: boolean }) {
         )}
       </div>
 
-      <div className="mt-8 grid gap-6 lg:grid-cols-[minmax(0,28rem)_1fr] lg:items-start">
-        <section className="w-full max-w-md lg:max-w-none rounded-2xl border border-border bg-card p-4 sm:p-5">
+      <div className="mt-6 grid gap-5 lg:grid-cols-[minmax(0,22rem)_1fr] lg:items-start">
+        <section className="w-full max-w-sm lg:max-w-none rounded-2xl border border-border bg-card p-3.5 sm:p-4">
           <div className="flex items-center justify-between gap-2">
             <div>
-              <h2 className="font-serif text-lg sm:text-xl font-bold">Popular books</h2>
+              <h2 className="font-serif text-base sm:text-lg font-bold">Popular books</h2>
             </div>
             {preview ? (
-              <span className="text-xs sm:text-sm font-semibold text-muted-foreground">Sample shelf</span>
+              <span className="text-xs font-semibold text-muted-foreground">Sample shelf</span>
             ) : (
-              <Link href="/member/books" data-testid="link-dashboard-books" className="text-xs sm:text-sm font-bold text-primary hover:underline shrink-0">
+              <Link href="/member/books" data-testid="link-dashboard-books" className="text-xs font-bold text-primary hover:underline shrink-0">
                 See all books
               </Link>
             )}
           </div>
           {!preview && books.isLoading ? (
-            <div className="mt-4 grid gap-2.5 sm:grid-cols-2">
-              {[1, 2, 3, 4].map(i => <Skeleton key={i} className="h-20" />)}
+            <div className="mt-3 grid gap-2">
+              {[1, 2, 3, 4, 5].map(i => <Skeleton key={i} className="h-14" />)}
             </div>
           ) : latest.length ? (
-            <div className="mt-4 grid gap-2.5 sm:grid-cols-2">
+            <div className="mt-3 grid gap-2">
               {latest.map(book => {
                 const content = (
                   <>
-                    <div className="h-14 w-10 shrink-0 overflow-hidden rounded-md bg-secondary">
+                    <div className="h-11 w-8 shrink-0 overflow-hidden rounded bg-secondary">
                       <BookCover book={book} className="h-full w-full" />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <h3 className="truncate font-serif font-bold text-sm">{book.title}</h3>
-                      <p className="truncate text-xs text-muted-foreground mt-0.5">{book.author}</p>
+                      <h3 className="truncate font-serif font-bold text-xs sm:text-sm">{book.title}</h3>
+                      <p className="truncate text-[11px] text-muted-foreground">{book.author}</p>
                     </div>
-                    {!preview && <ArrowUpRight size={15} className="text-muted-foreground shrink-0" />}
+                    {!preview && <ArrowUpRight size={14} className="text-muted-foreground shrink-0" />}
                   </>
                 );
                 return preview ? (
-                  <div key={book.id} data-testid={`row-preview-book-${Math.abs(book.id)}`} className="flex items-center gap-2.5 rounded-xl border border-border/70 p-2.5 bg-secondary/20">
+                  <div key={book.id} data-testid={`row-preview-book-${Math.abs(book.id)}`} className="flex items-center gap-2.5 rounded-lg border border-border/70 p-2 bg-secondary/20">
                     {content}
                   </div>
                 ) : (
-                  <Link key={book.id} href={`/member/books/${book.id}`} data-testid={`row-dashboard-book-${book.id}`} className="flex items-center gap-2.5 rounded-xl border border-border/70 p-2.5 hover:border-primary/40 hover:bg-secondary/40 transition">
+                  <Link key={book.id} href={`/member/books/${book.id}`} data-testid={`row-dashboard-book-${book.id}`} className="flex items-center gap-2.5 rounded-lg border border-border/70 p-2 hover:border-primary/40 hover:bg-secondary/40 transition">
                     {content}
                   </Link>
                 );
               })}
             </div>
           ) : (
-            <div className="mt-4">
+            <div className="mt-3">
               <EmptyState icon={BookOpen} title="The shelves are quiet" detail="Newly added books will appear here." />
             </div>
           )}
