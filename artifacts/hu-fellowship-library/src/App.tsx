@@ -2082,22 +2082,22 @@ function ForgotPassword() {
 function BookCover({ book, large = false, className = '' }: { book: Book; large?: boolean; className?: string }) {
   const [imgError, setImgError] = useState(false);
   const normalizedCoverUrl = resolveCoverImageUrl(book.coverUrl, book.id);
-  const appliedClass = className || (large ? 'h-72 sm:h-96' : 'h-36 sm:h-48');
+  const sizeClass = className || (large ? 'aspect-[2/3] w-48 sm:w-64' : 'h-36 sm:h-48 w-full');
 
   return (
-    <div className={`relative flex items-center justify-center overflow-hidden rounded-lg bg-neutral-950/80 p-0.5 ${className?.includes('h-') ? className : ''}`}>
+    <div className={`relative overflow-hidden rounded-lg bg-secondary/40 ${sizeClass}`}>
       {normalizedCoverUrl && !imgError ? (
         <img
           src={normalizedCoverUrl}
           alt={book.title}
           onError={() => setImgError(true)}
-          className={`w-full rounded-lg object-contain ${appliedClass}`}
+          className="block h-full w-full object-cover"
         />
       ) : (
-        <div className={`book-spine flex w-full flex-col justify-between rounded-lg bg-secondary p-3 sm:p-4 text-secondary-foreground ${appliedClass}`}>
-          <span className="font-mono text-[9px] sm:text-[10px] uppercase tracking-[.2em] text-primary truncate">{book.category}</span>
-          <BookOpen className="self-center text-primary/50 shrink-0" size={large ? 40 : 26} />
-          <span className="font-serif text-sm sm:text-lg font-bold leading-tight line-clamp-2">{book.title}</span>
+        <div className="book-spine flex h-full w-full flex-col justify-between rounded-lg bg-secondary p-2.5 sm:p-3.5 text-secondary-foreground">
+          <span className="font-mono text-[9px] sm:text-[10px] uppercase tracking-[.18em] text-primary truncate">{book.category}</span>
+          <BookOpen className="self-center text-primary/50 shrink-0" size={large ? 40 : 22} />
+          <span className="font-serif text-xs sm:text-sm font-bold leading-tight line-clamp-2">{book.title}</span>
         </div>
       )}
       <div className="book-crease-overlay" />
@@ -2114,36 +2114,36 @@ function ModernBookCard({ book, publicCard = false }: { book: Book; publicCard?:
   return (
     <Link
       href={detailLink}
-      className="group relative flex flex-col justify-between rounded-xl sm:rounded-2xl bg-card border border-border p-1.5 sm:p-2.5 md:p-3 shadow-xs hover:shadow-lg hover:border-primary/40 transition duration-200 cursor-pointer"
+      className="group relative flex flex-col justify-between overflow-hidden rounded-xl bg-card border border-border shadow-xs hover:shadow-lg hover:border-primary/40 transition duration-200 cursor-pointer"
       data-testid={`card-book-${book.id}`}
     >
-      <div className="relative flex items-center justify-center aspect-[2/3] max-h-36 min-[440px]:max-h-40 sm:max-h-64 w-full overflow-hidden rounded-lg sm:rounded-xl bg-neutral-950/80 dark:bg-black/90 p-0.5 shadow-xs">
+      <div className="relative aspect-[2/3] w-full overflow-hidden bg-secondary/40">
         {normalizedCoverUrl && !imgError ? (
           <img
             src={normalizedCoverUrl}
             alt={book.title}
             onError={() => setImgError(true)}
-            className="h-full w-full object-contain rounded-md sm:rounded-lg transition duration-300 group-hover:scale-[1.02]"
+            className="block h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
           />
         ) : (
-          <div className="flex h-full w-full flex-col justify-between p-2 sm:p-3.5 bg-gradient-to-br from-neutral-800 via-neutral-900 to-neutral-950 text-white rounded-md sm:rounded-lg">
-            <div className="text-[8px] sm:text-[10px] font-mono uppercase tracking-wider text-neutral-300 truncate">{book.category}</div>
-            <BookOpen className="self-center text-white/30" size={20} />
+          <div className="flex h-full w-full flex-col justify-between p-2.5 bg-gradient-to-br from-neutral-800 via-neutral-900 to-neutral-950 text-white">
+            <div className="text-[8px] sm:text-[9px] font-mono uppercase tracking-wider text-neutral-300 truncate">{book.category}</div>
+            <BookOpen className="self-center text-white/30" size={18} />
             <div>
               <div className="font-serif font-bold text-[10px] sm:text-xs leading-tight line-clamp-2 text-white">{book.title}</div>
-              <div className="text-[8px] sm:text-[10px] text-neutral-400 truncate mt-0.5">{book.author}</div>
+              <div className="text-[8px] sm:text-[9px] text-neutral-400 truncate mt-0.5">{book.author}</div>
             </div>
           </div>
         )}
 
-        <div className="absolute top-1 right-1 sm:top-1.5 sm:right-1.5 z-10">
-          <span className="inline-flex items-center rounded-full px-1.5 sm:px-2 py-0.5 text-[7px] sm:text-[9px] font-bold uppercase tracking-wider shadow bg-black/85 text-white ring-1 ring-white/20 backdrop-blur-sm">
+        <div className="absolute top-1.5 right-1.5 z-10">
+          <span className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[7px] sm:text-[8px] font-bold uppercase tracking-wider shadow bg-black/85 text-white ring-1 ring-white/20 backdrop-blur-sm">
             {book.type === 'softcopy' ? 'Softcopy' : 'Hardcopy'}
           </span>
         </div>
       </div>
 
-      <div className="mt-2 text-center">
+      <div className="px-2 py-2 text-center">
         <h4 className="font-serif font-bold text-[11px] sm:text-xs leading-tight line-clamp-1 group-hover:text-primary transition-colors text-foreground">
           {book.title}
         </h4>
@@ -2218,70 +2218,87 @@ function ShelfBookCard({ book, publicCard = false }: { book: Book; publicCard?: 
   const detailLink = publicCard ? '/login' : `/member/books/${book.id}`;
 
   return (
-    <div className="standing-book group flex flex-col justify-end w-44 sm:w-52 shrink-0 select-none pb-1" data-testid={`shelf-book-${book.id}`}>
+    <div className="standing-book group flex flex-col justify-end w-28 sm:w-32 md:w-36 shrink-0 select-none pb-1" data-testid={`shelf-book-${book.id}`}>
       <Link href={detailLink} className="relative block">
-        <div className="relative overflow-hidden rounded-lg shadow-lg transition duration-300 group-hover:shadow-2xl">
-          <div className="absolute top-2.5 right-2.5 z-20">
-            <span className="inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider shadow-md bg-black/85 text-white ring-1 ring-white/20 backdrop-blur-sm">
+        <div className="relative overflow-hidden rounded-lg shadow-md transition duration-300 group-hover:shadow-xl">
+          <div className="absolute top-1.5 right-1.5 z-20">
+            <span className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[8px] sm:text-[9px] font-bold uppercase tracking-wider shadow bg-black/85 text-white ring-1 ring-white/20 backdrop-blur-sm">
               {book.type === 'softcopy' ? 'Softcopy' : 'Hardcopy'}
             </span>
           </div>
 
-          <BookCover book={book} className="h-64 sm:h-72 w-full object-cover" />
+          <BookCover book={book} className="aspect-[2/3] w-full" />
 
-          <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/40 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex flex-col justify-end p-3.5 z-30">
-            <div className="text-white text-xs font-serif font-bold line-clamp-2 mb-1">{book.title}</div>
-            <div className="text-white/75 text-[11px] truncate mb-2.5">by {book.author}</div>
-            <div className="flex gap-1.5 flex-wrap items-center">
-              <span className="inline-flex items-center gap-1 rounded bg-primary/90 px-2.5 py-1 text-[11px] font-bold text-white shadow-sm">
-                View book <ArrowRight size={12} />
-              </span>
-            </div>
+          <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/40 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-200 hidden sm:flex flex-col justify-end p-2.5 z-30">
+            <div className="text-white text-xs font-serif font-bold line-clamp-2 mb-0.5">{book.title}</div>
+            <div className="text-white/75 text-[10px] truncate mb-2">by {book.author}</div>
+            <span className="inline-flex items-center gap-1 self-start rounded bg-primary/90 px-2 py-0.5 text-[10px] font-bold text-white shadow-sm">
+              View book <ArrowRight size={11} />
+            </span>
           </div>
         </div>
 
         <div className="book-plank-shadow" />
       </Link>
 
-      <div className="mt-3.5 px-1 text-center">
+      <div className="mt-2 px-0.5 text-center">
         <Link href={detailLink} className="block group-hover:text-primary transition-colors">
-          <h4 className="font-serif text-sm font-bold leading-snug line-clamp-1">{book.title}</h4>
+          <h4 className="font-serif text-[11px] sm:text-xs font-bold leading-tight line-clamp-1">{book.title}</h4>
         </Link>
-        <p className="text-[11px] text-muted-foreground truncate">{book.author}</p>
-        <div className="mt-1 flex items-center justify-center gap-1.5">
-          {book.type !== 'softcopy' && (
-            <Status tone={book.available > 0 ? 'good' : 'bad'}>
-              {book.available > 0 ? `${book.available} available` : 'On loan'}
-            </Status>
-          )}
+        <p className="text-[9px] sm:text-[10px] text-muted-foreground truncate mt-0.5">{book.author}</p>
+        <div className="mt-0.5 text-[8px] sm:text-[10px] font-semibold text-foreground/80 truncate">
+          {book.type === 'softcopy' ? 'Digital Edition' : (book.available > 0 ? `${book.available} available` : 'On loan')}
         </div>
       </div>
     </div>
   );
 }
 
-function BookshelfRow({ title, eyebrow, books, publicShelf = false }: { title?: string; eyebrow?: string; books: Book[]; publicShelf?: boolean }) {
+function BookshelfRow({
+  title,
+  eyebrow,
+  books,
+  publicShelf = false,
+  onViewAll,
+}: {
+  title?: string;
+  eyebrow?: string;
+  books: Book[];
+  publicShelf?: boolean;
+  onViewAll?: () => void;
+}) {
   if (!books.length) return null;
   return (
     <div className="bookshelf-shelf">
       {(title || eyebrow) && (
-        <div className="mb-4 flex items-center justify-between border-b border-border/60 pb-2 px-2">
-          <div className="flex items-center gap-3">
-            <span className="flex h-7 w-7 items-center justify-center rounded-md bg-primary/10 text-primary">
-              <Library size={16} />
+        <div className="mb-2.5 flex items-center justify-between border-b border-border/60 pb-2 px-1">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+              <Library size={15} />
             </span>
-            <div>
-              {eyebrow && <div className="text-[10px] font-bold uppercase tracking-[.2em] text-accent">{eyebrow}</div>}
-              {title && <h3 className="font-serif text-xl font-bold">{title}</h3>}
+            <div className="min-w-0">
+              {eyebrow && <div className="text-[10px] font-bold uppercase tracking-[.18em] text-accent">{eyebrow}</div>}
+              {title && <h3 className="font-serif text-base sm:text-xl font-bold truncate">{title}</h3>}
             </div>
           </div>
-          <span className="text-xs font-mono text-muted-foreground bg-secondary/60 rounded-full px-2.5 py-0.5">
-            {books.length} {books.length === 1 ? 'book' : 'books'}
-          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-[11px] font-mono text-muted-foreground bg-secondary/60 rounded-full px-2.5 py-0.5">
+              {books.length} {books.length === 1 ? 'book' : 'books'}
+            </span>
+            {onViewAll && (
+              <button
+                type="button"
+                onClick={onViewAll}
+                className="text-xs font-semibold text-primary hover:underline transition"
+              >
+                View all
+              </button>
+            )}
+          </div>
         </div>
       )}
-      
-      <div className="flex items-end gap-6 overflow-x-auto pb-1 px-4 sm:px-6 pt-6 scrollbar-thin">
+
+      <div className="flex items-end gap-3.5 sm:gap-5 overflow-x-auto pb-1 px-2 sm:px-4 pt-3 scrollbar-thin">
         {books.map(book => (
           <ShelfBookCard key={book.id} book={book} publicCard={publicShelf} />
         ))}
@@ -2913,10 +2930,6 @@ function MemberBooks() {
     }
   }
 
-  const popularBooks = books.filter(b => b.featured).length > 0
-    ? books.filter(b => b.featured)
-    : books.slice(0, 6);
-
   return (
     <AuthenticatedLayout>
       <PageHeading
@@ -2979,61 +2992,23 @@ function MemberBooks() {
       {query.isError ? (
         <ErrorState retry={() => query.refetch()} />
       ) : (query.isLoading && !query.data) ? (
-        <div className="grid grid-cols-2 min-[440px]:grid-cols-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2 sm:gap-3 md:gap-4">
-          {[1,2,3,4,5,6].map(i => <Skeleton key={i} className="h-44 sm:h-72 rounded-xl sm:rounded-2xl" />)}
+        <div className="grid grid-cols-2 min-[380px]:grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-2.5 sm:gap-3">
+          {[1,2,3,4,5,6].map(i => <Skeleton key={i} className="aspect-[2/3] w-full rounded-xl" />)}
         </div>
       ) : books.length ? (
         viewMode === 'store' ? (
-          <div className="space-y-8 sm:space-y-10">
-            {category || language || search ? (
-              <div>
-                <div className="mb-3 sm:mb-4 flex items-center justify-between">
-                  <h3 className="font-serif text-lg sm:text-2xl font-bold text-foreground">
-                    {category || language || 'Search Results'}
-                  </h3>
-                  <span className="text-xs sm:text-sm font-semibold text-muted-foreground">
-                    {books.length} {books.length === 1 ? 'book' : 'books'}
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 min-[440px]:grid-cols-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2 sm:gap-3 md:gap-4">
-                  {books.map(book => <ModernBookCard key={book.id} book={book} />)}
-                </div>
-              </div>
-            ) : (
-              <>
-                <div>
-                  <div className="mb-3 sm:mb-4 flex items-center justify-between">
-                    <h3 className="font-serif text-lg sm:text-2xl font-bold text-foreground">Popular books</h3>
-                    <span className="text-xs sm:text-sm font-semibold text-foreground hover:underline cursor-pointer">
-                      View all
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-2 min-[440px]:grid-cols-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2 sm:gap-3 md:gap-4">
-                    {popularBooks.map(book => <ModernBookCard key={book.id} book={book} />)}
-                  </div>
-                </div>
-
-                {Object.entries(booksByCategory).map(([catName, catBooks]) => (
-                  <div key={catName}>
-                    <div className="mb-3 sm:mb-4 flex items-center justify-between">
-                      <h3 className="font-serif text-lg sm:text-2xl font-bold text-foreground">{catName}</h3>
-                      <button
-                        onClick={() => setCategory(catName)}
-                        className="text-xs sm:text-sm font-semibold text-foreground hover:underline transition"
-                      >
-                        View all ({catBooks.length})
-                      </button>
-                    </div>
-                    <div className="grid grid-cols-2 min-[440px]:grid-cols-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2 sm:gap-3 md:gap-4">
-                      {catBooks.map(book => <ModernBookCard key={book.id} book={book} />)}
-                    </div>
-                  </div>
-                ))}
-              </>
-            )}
+          <div className="bookshelf-stage space-y-6 sm:space-y-8">
+            {Object.entries(booksByCategory).map(([catName, catBooks]) => (
+              <BookshelfRow
+                key={catName}
+                title={catName}
+                books={catBooks}
+                onViewAll={category ? undefined : () => setCategory(catName)}
+              />
+            ))}
           </div>
         ) : (
-          <div className="grid grid-cols-2 min-[440px]:grid-cols-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2 sm:gap-3 md:gap-4">
+          <div className="grid grid-cols-2 min-[380px]:grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-2.5 sm:gap-3">
             {books.map(book => <ModernBookCard key={book.id} book={book} />)}
           </div>
         )
